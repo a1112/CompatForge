@@ -26,9 +26,15 @@ use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROBE_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_PREPARED_DESCRIPTOR_BYTES: u64 = 64 * 1024;
 const AUTO_PACK_ID: &str = "wine-macos-auto-preview";
 const AUTO_CAPABILITIES: &[&str] = &["guest-i386", "guest-x86_64", "new-wow64"];
 const AUTO_WINED3D_CAPABILITIES: &[&str] = &["d3d9", "d3d11", "opengl"];
+
+const PREPARED_RUNTIME_CANDIDATES: [(&str, &str); 2] = [
+    ("crossover", "crossover-interactive-derived"),
+    ("whisky", "whisky-interactive-derived"),
+];
 
 /// Configuration emitted by a trusted Runtime Pack materializer.
 ///
@@ -159,10 +165,24 @@ struct DiscoveredWine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalWineCandidate {
-    source: &'static str,
+    source: String,
     root: PathBuf,
-    wine: &'static str,
-    wineserver: &'static str,
+    wine: String,
+    wineserver: String,
+    requested_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreparedRuntimeDescriptor {
+    architecture: CpuArchitecture,
+    materialized_root: String,
+    runtime_id: String,
+    schema_version: String,
+    source: String,
+    version: String,
+    wine: String,
+    wineserver: String,
 }
 
 impl MacOsProviderConfig {
@@ -573,11 +593,11 @@ fn discover_local_wine(
     let candidates = local_wine_candidates(home.as_deref());
     for candidate in candidates {
         if let Ok(discovered) = verify_discovered_candidate(
-            candidate.source,
+            &candidate.source,
             &candidate.root,
-            candidate.wine,
-            candidate.wineserver,
-            "",
+            &candidate.wine,
+            &candidate.wineserver,
+            candidate.requested_version.as_deref().unwrap_or_default(),
             command,
         ) {
             return Ok(discovered);
@@ -587,14 +607,76 @@ fn discover_local_wine(
     Err(MacOsBootstrapError::DiscoveryFailed)
 }
 
+fn prepared_runtime_candidate(root: &Path, runtime_id: &str, expected_source: &str) -> Option<LocalWineCandidate> {
+    let descriptor_path = root.join("descriptor.json");
+    let metadata = fs::symlink_metadata(&descriptor_path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_PREPARED_DESCRIPTOR_BYTES {
+        return None;
+    }
+
+    let descriptor_file = File::open(&descriptor_path).ok()?;
+    let mut descriptor_bytes = Vec::new();
+    descriptor_file
+        .take(MAX_PREPARED_DESCRIPTOR_BYTES.saturating_add(1))
+        .read_to_end(&mut descriptor_bytes)
+        .ok()?;
+    if descriptor_bytes.len() as u64 > MAX_PREPARED_DESCRIPTOR_BYTES {
+        return None;
+    }
+    let descriptor: PreparedRuntimeDescriptor = serde_json::from_slice(&descriptor_bytes).ok()?;
+
+    if descriptor.schema_version != SCHEMA_VERSION_V1
+        || descriptor.runtime_id != runtime_id
+        || descriptor.source != expected_source
+        || descriptor.architecture != CpuArchitecture::X86_64
+        || descriptor.version.is_empty()
+        || !Path::new(&descriptor.materialized_root).is_absolute()
+    {
+        return None;
+    }
+
+    let root = fs::canonicalize(root).ok()?;
+    if !root.is_dir() || fs::canonicalize(&descriptor.materialized_root).ok()? != root {
+        return None;
+    }
+
+    for relative in [&descriptor.wine, &descriptor.wineserver] {
+        validate_portable_relative_path("prepared runtime entrypoint", relative).ok()?;
+        let entrypoint = fs::canonicalize(root.join(relative)).ok()?;
+        if !entrypoint.starts_with(&root) || !entrypoint.is_file() {
+            return None;
+        }
+    }
+
+    Some(LocalWineCandidate {
+        source: descriptor.source,
+        root,
+        wine: descriptor.wine,
+        wineserver: descriptor.wineserver,
+        requested_version: Some(descriptor.version),
+    })
+}
+
 fn local_wine_candidates(home: Option<&Path>) -> Vec<LocalWineCandidate> {
     let mut candidates = Vec::new();
+    if let Some(home) = home {
+        for (runtime_id, expected_source) in PREPARED_RUNTIME_CANDIDATES {
+            let root = home
+                .join("Library/Caches/dev.compatforge/interactive-runtimes")
+                .join(runtime_id);
+            if let Some(candidate) = prepared_runtime_candidate(&root, runtime_id, expected_source) {
+                candidates.push(candidate);
+            }
+        }
+    }
+
     let mut add = |source: &'static str, root: PathBuf, wine: &'static str, wineserver: &'static str| {
         candidates.push(LocalWineCandidate {
-            source,
+            source: source.into(),
             root,
-            wine,
-            wineserver,
+            wine: wine.into(),
+            wineserver: wineserver.into(),
+            requested_version: None,
         });
     };
 
@@ -683,8 +765,16 @@ fn verify_discovered_candidate(
     validate_portable_relative_path("wine", wine_relative).map_err(|_| MacOsBootstrapError::CandidateRejected)?;
     validate_portable_relative_path("wineserver", wineserver_relative)
         .map_err(|_| MacOsBootstrapError::CandidateRejected)?;
-    let wine_path = root.join(wine_relative);
-    let wineserver_path = root.join(wineserver_relative);
+    let wine_path = fs::canonicalize(root.join(wine_relative)).map_err(|_| MacOsBootstrapError::CandidateRejected)?;
+    let wineserver_path =
+        fs::canonicalize(root.join(wineserver_relative)).map_err(|_| MacOsBootstrapError::CandidateRejected)?;
+    if !wine_path.starts_with(&root)
+        || !wineserver_path.starts_with(&root)
+        || !wine_path.is_file()
+        || !wineserver_path.is_file()
+    {
+        return Err(MacOsBootstrapError::CandidateRejected);
+    }
     let wine_path = verify_entrypoint(
         &root,
         &VerifiedEntrypoint {
@@ -1732,6 +1822,170 @@ mod tests {
             assert_eq!(pair[0].wineserver, "bin/wineserver");
             assert_eq!(pair[1].wineserver, "bin/wineserver");
         }
+    }
+
+    fn write_prepared_descriptor(
+        home: &Path,
+        runtime_id: &str,
+        source: &str,
+        version: &str,
+        materialized_root: &Path,
+        wine: &str,
+        wineserver: &str,
+    ) -> PathBuf {
+        let root = home
+            .join("Library/Caches/dev.compatforge/interactive-runtimes")
+            .join(runtime_id);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let bytes = mach_o(CpuArchitecture::X86_64);
+        for relative in [wine, wineserver] {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            make_executable(&path);
+        }
+        let descriptor = serde_json::json!({
+            "architecture": "x86_64",
+            "materializedRoot": materialized_root,
+            "runtimeId": runtime_id,
+            "schemaVersion": "1",
+            "source": source,
+            "version": version,
+            "wine": wine,
+            "wineserver": wineserver,
+        });
+        fs::write(root.join("descriptor.json"), serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        root
+    }
+
+    #[test]
+    fn prepared_runtime_candidates_are_prioritized_and_version_pinned() {
+        let home = temporary_directory("prepared-priority");
+        let crossover_root = home.join("Library/Caches/dev.compatforge/interactive-runtimes/crossover");
+        let whisky_root = home.join("Library/Caches/dev.compatforge/interactive-runtimes/whisky");
+        write_prepared_descriptor(
+            &home,
+            "crossover",
+            "crossover-interactive-derived",
+            "11.0-8726-g2e2f5fca349",
+            &crossover_root,
+            "bin/wine",
+            "bin/wineserver",
+        );
+        write_prepared_descriptor(
+            &home,
+            "whisky",
+            "whisky-interactive-derived",
+            "7.7",
+            &whisky_root,
+            "bin/wine",
+            "bin/wineserver",
+        );
+
+        let candidates = local_wine_candidates(Some(&home));
+        assert_eq!(candidates[0].source, "crossover-interactive-derived");
+        assert_eq!(candidates[0].root, crossover_root.canonicalize().unwrap());
+        assert_eq!(
+            candidates[0].requested_version.as_deref(),
+            Some("11.0-8726-g2e2f5fca349")
+        );
+        assert_eq!(candidates[1].source, "whisky-interactive-derived");
+        assert_eq!(candidates[1].requested_version.as_deref(), Some("7.7"));
+        assert_eq!(candidates[2].source, "crossover-app");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn prepared_descriptor_is_strict_and_invalid_candidates_fall_back_to_raw() {
+        let home = temporary_directory("prepared-validation");
+        let root = write_prepared_descriptor(
+            &home,
+            "crossover",
+            "crossover-interactive-derived",
+            "11.0",
+            &home.join("Library/Caches/dev.compatforge/interactive-runtimes/crossover"),
+            "bin/wine",
+            "bin/wineserver",
+        );
+        let descriptor_path = root.join("descriptor.json");
+        let descriptor = serde_json::json!({
+            "architecture": "x86_64",
+            "materializedRoot": root,
+            "runtimeId": "crossover",
+            "schemaVersion": "1",
+            "source": "crossover-interactive-derived",
+            "version": "11.0",
+            "wine": "bin/wine",
+            "wineserver": "bin/wineserver",
+            "unexpected": true,
+        });
+        fs::write(&descriptor_path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        assert!(prepared_runtime_candidate(&root, "crossover", "crossover-interactive-derived").is_none());
+
+        let descriptor = serde_json::json!({
+            "architecture": "x86_64",
+            "materializedRoot": home,
+            "runtimeId": "crossover",
+            "schemaVersion": "1",
+            "source": "crossover-interactive-derived",
+            "version": "11.0",
+            "wine": "bin/wine",
+            "wineserver": "bin/wineserver",
+        });
+        fs::write(&descriptor_path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        assert!(prepared_runtime_candidate(&root, "crossover", "crossover-interactive-derived").is_none());
+
+        let descriptor = serde_json::json!({
+            "architecture": "x86_64",
+            "materializedRoot": root,
+            "runtimeId": "crossover",
+            "schemaVersion": "1",
+            "source": "crossover-interactive-derived",
+            "version": "11.0",
+            "wine": "../outside/wine",
+            "wineserver": "bin/wineserver",
+        });
+        fs::write(&descriptor_path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        assert!(prepared_runtime_candidate(&root, "crossover", "crossover-interactive-derived").is_none());
+
+        fs::write(
+            &descriptor_path,
+            vec![b' '; (MAX_PREPARED_DESCRIPTOR_BYTES as usize) + 1],
+        )
+        .unwrap();
+        assert!(prepared_runtime_candidate(&root, "crossover", "crossover-interactive-derived").is_none());
+        let candidates = local_wine_candidates(Some(&home));
+        assert_eq!(candidates[0].source, "crossover-app");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn prepared_descriptor_version_must_match_bounded_probe() {
+        let home = temporary_directory("prepared-version");
+        let root = write_prepared_descriptor(
+            &home,
+            "crossover",
+            "crossover-interactive-derived",
+            "11.1",
+            &home.join("Library/Caches/dev.compatforge/interactive-runtimes/crossover"),
+            "bin/wine",
+            "bin/wineserver",
+        );
+        let candidate = prepared_runtime_candidate(&root, "crossover", "crossover-interactive-derived").unwrap();
+        let command = SuccessfulCommand {
+            calls: AtomicUsize::new(0),
+        };
+        assert!(verify_discovered_candidate(
+            &candidate.source,
+            &candidate.root,
+            &candidate.wine,
+            &candidate.wineserver,
+            candidate.requested_version.as_deref().unwrap(),
+            &command,
+        )
+        .is_err());
+        assert_eq!(command.calls.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

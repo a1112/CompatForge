@@ -105,6 +105,8 @@ COMPATFORGE_DESKTOP_SMOKE=1 \
   apps/desktop/src-tauri/target/release/bundle/macos/CompatForge.app/Contents/MacOS/CompatForge
 ```
 
+macOS 自动发现优先检查本地已准备的 `~/Library/Caches/dev.compatforge/interactive-runtimes/{crossover,whisky}`，让桌面与验收工具使用相同的交互式入口。Core 严格检查 descriptor 的结构、运行时身份、目录、相对入口与实际执行版本；候选无效时继续检查原始 CrossOver/Whisky 安装。这些本地 preview 运行时仍不构成发行认证。Apple Silicon 上运行 x86_64 Wine 需要可执行的 Rosetta 2。
+
 三个 GUI 基线的下载与验收必须使用仓库外目录；下载命令默认拒绝网络：
 
 ```bash

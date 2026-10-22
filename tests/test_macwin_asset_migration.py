@@ -7306,6 +7306,64 @@ class MacWinRecipeConversionTests(unittest.TestCase):
             self.assertTrue(injected)
             self.assertEqual(errors, [])
 
+    def test_repository_scan_prunes_known_output_roots_but_scans_source_paths(self) -> None:
+        validator = MigrationLayoutTests._load_repository_validator()
+        with tempfile.TemporaryDirectory(
+            prefix=".macwin-task5-validator-", dir=ROOT
+        ) as directory:
+            temporary_root = Path(directory)
+            ignored_paths = (
+                temporary_root / "target/debug/generated.d",
+                temporary_root / "apps/desktop/node_modules/package/generated.js",
+                temporary_root / "apps/desktop/dist/assets/generated.js",
+                temporary_root / "apps/desktop/src-tauri/target/debug/generated.d",
+                temporary_root / "apps/desktop/src-tauri/gen/generated.rs",
+            )
+            source_paths = (
+                temporary_root / "crates/example/target/source.txt",
+                temporary_root / "crates/example/node_modules/source.txt",
+                temporary_root / "crates/example/dist/source.txt",
+                temporary_root / "crates/example/gen/source.txt",
+                temporary_root / "crates/example/coverage/source.txt",
+            )
+            hostile = b"/Users/" + b"a1-6/"
+            for path in (*ignored_paths, *source_paths):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(hostile)
+
+            validator.ROOT = temporary_root
+            errors, binding = validator._scan_developer_paths(None, None, None)
+            binding.revalidate()
+
+            marker = "/Users/" + "a1-6/"
+            self.assertEqual(
+                sorted(errors),
+                sorted(
+                    f"{path.relative_to(temporary_root)}: contains developer path {marker}"
+                    for path in source_paths
+                ),
+            )
+
+    def test_markdown_link_scan_prunes_nested_node_modules(self) -> None:
+        validator = MigrationLayoutTests._load_repository_validator()
+        with tempfile.TemporaryDirectory(
+            prefix=".macwin-task5-validator-", dir=ROOT
+        ) as directory:
+            temporary_root = Path(directory)
+            source = temporary_root / "docs/README.md"
+            dependency = temporary_root / "apps/desktop/node_modules/package/README.md"
+            source.parent.mkdir(parents=True)
+            dependency.parent.mkdir(parents=True)
+            source.write_text("[missing](missing.md)\n", encoding="utf-8")
+            dependency.write_text("[missing](missing.md)\n", encoding="utf-8")
+
+            validator.ROOT = temporary_root
+
+            self.assertEqual(
+                validator.validate_markdown_links(),
+                ["docs/README.md: broken local link: missing.md"],
+            )
+
     def test_repository_validator_accepts_ancestor_timestamp_drift_inside_path_chain(self) -> None:
         validator = MigrationLayoutTests._load_repository_validator()
         with tempfile.TemporaryDirectory(
@@ -8757,6 +8815,32 @@ class MacWinMigrationTransactionTests(unittest.TestCase):
                 with self.assertRaises(self.converter.ConversionError):
                     self.converter.check_generated_documents(root, self.documents)
 
+    @staticmethod
+    def _descriptor_directory() -> Path:
+        for candidate in (Path("/proc/self/fd"), Path("/dev/fd")):
+            try:
+                with os.scandir(candidate) as entries:
+                    next(entries, None)
+            except OSError:
+                continue
+            return candidate
+        raise unittest.SkipTest("host does not expose a process descriptor directory")
+
+    @classmethod
+    def _descriptor_count(cls) -> int:
+        directory = cls._descriptor_directory()
+        try:
+            with os.scandir(directory) as entries:
+                return sum(
+                    1
+                    for entry in entries
+                    if entry.name.isascii() and entry.name.isdecimal()
+                )
+        except OSError as error:
+            raise unittest.SkipTest(
+                "process descriptor directory became unavailable"
+            ) from error
+
     def test_scan_enforces_the_entry_limit_incrementally(self) -> None:
         consumed = 0
 
@@ -8807,10 +8891,12 @@ class MacWinMigrationTransactionTests(unittest.TestCase):
             generated.mkdir(parents=True)
             (generated / "A.json").write_bytes(b"{}\n")
             try:
-                with (generated / "a.json").open("xb") as lowercase:
-                    lowercase.write(b"{}\n")
+                (generated / "a.json").touch(exist_ok=False)
             except FileExistsError:
                 self.skipTest("case-colliding names cannot coexist on this filesystem")
+            if os.path.samefile(generated / "A.json", generated / "a.json"):
+                self.skipTest("case-colliding names resolve to the same file")
+            (generated / "a.json").write_bytes(b"{}\n")
             with self.assertRaises(self.converter.ConversionError):
                 self.converter.read_generated_documents(root)
 
@@ -8918,15 +9004,14 @@ class MacWinMigrationTransactionTests(unittest.TestCase):
                 parent_descriptor,
             )
             try:
-                fd_directory = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
-                before = len(os.listdir(fd_directory))
+                before = self._descriptor_count()
                 with mock.patch.object(
                     self.converter.os,
                     "fstat",
                     side_effect=OSError("injected post-open failure"),
                 ), self.assertRaises(self.converter.ConversionError):
                     self.converter._open_bound_child(parent, "child")
-                self.assertEqual(len(os.listdir(fd_directory)), before)
+                self.assertEqual(self._descriptor_count(), before)
             finally:
                 os.close(parent_descriptor)
 
@@ -8949,8 +9034,7 @@ class MacWinMigrationTransactionTests(unittest.TestCase):
                     raise OSError("injected destination parent open failure")
                 return original_open(path, *args, **kwargs)
 
-            fd_directory = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
-            before = len(os.listdir(fd_directory))
+            before = self._descriptor_count()
             with mock.patch.object(
                 self.converter.os, "open", side_effect=fail_destination
             ), self.assertRaises(OSError):
@@ -8959,7 +9043,7 @@ class MacWinMigrationTransactionTests(unittest.TestCase):
                     destination_parent / "value",
                     exchange=False,
                 )
-            self.assertEqual(len(os.listdir(fd_directory)), before)
+            self.assertEqual(self._descriptor_count(), before)
 
     def test_every_install_failure_restores_the_exact_mixed_tree(self) -> None:
         initial = {
@@ -13540,7 +13624,10 @@ class MacWinMigrationSideEffectTests(unittest.TestCase):
             return ((root.name, "file", len(raw), hashlib.sha256(raw).hexdigest(), identity),)
         root_identity = self._snapshot_identity(root_metadata)
         records: list[tuple[object, ...]] = [(".", "directory", root_identity)]
-        generated = (root / "migration/macwin/generated").absolute()
+        excluded_roots = (
+            (root / "migration/macwin/generated").absolute(),
+            (root / "apps/desktop/src-tauri/target").absolute(),
+        )
         held_root = self.converter._hold_generated_directories([root])[0]
 
         def scan(directory, prefix: str) -> None:
@@ -13553,7 +13640,10 @@ class MacWinMigrationSideEffectTests(unittest.TestCase):
                 path = directory.path / entry.name
                 relative = f"{prefix}/{entry.name}" if prefix else entry.name
                 absolute = path.absolute()
-                if exclude_generated and (absolute == generated or generated in absolute.parents):
+                if exclude_generated and any(
+                    absolute == excluded or excluded in absolute.parents
+                    for excluded in excluded_roots
+                ):
                     continue
                 metadata = os.lstat(path)
                 self._reject_snapshot_reparse(metadata)

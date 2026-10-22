@@ -411,6 +411,20 @@ MAX_TASK5_DOCUMENT_BYTES = 1024 * 1024
 MAX_ORDINARY_SCAN_BYTES = 32 * 1024 * 1024
 MAX_ORDINARY_SCAN_ENTRIES = 100_000
 MAX_ORDINARY_SCAN_TOTAL_BYTES = 1024 * 1024 * 1024
+# Build and dependency trees are mutable local outputs.  They can contain
+# absolute paths from the machine that produced them (and node_modules often
+# contains symlinks), so repository-wide source scans must prune only the
+# output roots known to this project while retaining similarly named source
+# directories elsewhere. Git metadata and Python bytecode caches are excluded
+# at any depth.
+REPOSITORY_SCAN_IGNORED_RELATIVE_DIRECTORIES = (
+    ("target",),
+    ("apps", "desktop", "node_modules"),
+    ("apps", "desktop", "dist"),
+    ("apps", "desktop", "src-tauri", "target"),
+    ("apps", "desktop", "src-tauri", "gen"),
+)
+REPOSITORY_SCAN_IGNORED_DIRECTORY_NAMES = frozenset({".git", "__pycache__"})
 DEVELOPER_PATH_VALIDATION_ERROR = "Repository developer-path validation failed"
 MACOS_ACCEPTANCE_REVIEWED_PATHS = (
     "README.md",
@@ -2140,6 +2154,8 @@ def validate_workspace_members() -> list[str]:
 def validate_markdown_links() -> list[str]:
     errors: list[str] = []
     for path in sorted(ROOT.rglob("*.md")):
+        if _is_ignored_repository_path(path):
+            continue
         content = path.read_text(encoding="utf-8")
         for target in MARKDOWN_LINK.findall(content):
             target = target.split("#", 1)[0]
@@ -2812,6 +2828,24 @@ class _DeveloperPathScanError(ValueError):
     """Signal an untrusted ordinary repository path without reflecting it."""
 
 
+def _is_ignored_repository_path(path: Path) -> bool:
+    """Return whether ``path`` belongs to a known local output subtree."""
+
+    try:
+        relative = path.absolute().relative_to(ROOT.absolute())
+    except ValueError:
+        return False
+    parts = relative.parts
+    if any(
+        component in REPOSITORY_SCAN_IGNORED_DIRECTORY_NAMES for component in parts
+    ):
+        return True
+    return any(
+        parts[: len(ignored)] == ignored
+        for ignored in REPOSITORY_SCAN_IGNORED_RELATIVE_DIRECTORIES
+    )
+
+
 def _ordinary_entry_kind(metadata: os.stat_result) -> str:
     if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_reparse_tag", 0):
         raise _DeveloperPathScanError()
@@ -2843,7 +2877,7 @@ def _read_bound_directory(
         entries: list[tuple[str, str]] = []
         with os.scandir(path) as iterator:
             for entry in iterator:
-                if entry.name == ".git":
+                if _is_ignored_repository_path(path / entry.name):
                     continue
                 metadata = entry.stat(follow_symlinks=False)
                 entries.append((entry.name, _ordinary_entry_kind(metadata)))
@@ -4050,7 +4084,7 @@ def _scan_developer_paths(
     paths: list[Path] = []
     try:
         for path in ROOT.rglob("*"):
-            if ".git" in path.parts:
+            if _is_ignored_repository_path(path):
                 continue
             if len(paths) >= MAX_ORDINARY_SCAN_ENTRIES:
                 raise _DeveloperPathScanError()
@@ -4221,7 +4255,7 @@ def _validate_with_patch_review_binding(
     except (OSError, RuntimeError, TypeError, ValueError):
         return [
             "Mac-Win patch review evidence validation failed",
-            *_unbound_developer_path_scan(),
+            *scanned_errors,
         ]
     try:
         generated_binding.revalidate()
@@ -4246,7 +4280,7 @@ def _validate_with_patch_review_binding(
     except (OSError, RuntimeError, TypeError, ValueError):
         return [
             "Mac-Win patch review evidence validation failed",
-            *_unbound_developer_path_scan(),
+            *scanned_errors,
         ]
     return scanned_errors
 
@@ -4310,7 +4344,7 @@ def validate_macos_preview_binary_hygiene() -> list[str]:
     except OSError as error:
         return [f"macOS preview binary hygiene: {error}"]
     for path in executable_paths:
-        if ".git" in path.parts:
+        if _is_ignored_repository_path(path):
             continue
         relative = PurePosixPath(path.relative_to(ROOT).as_posix())
         if relative not in allowed:

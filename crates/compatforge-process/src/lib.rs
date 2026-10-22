@@ -6518,6 +6518,100 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wine_prefix_cleanup_does_not_kill_unrelated_windows_directory_holders() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "compatforge-wine-windows-cleanup-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let windows = directory.join("drive_c/windows");
+        let system32 = windows.join("system32");
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::write(system32.join("ntdll.dll"), b"marker").unwrap();
+        let other_directory = std::env::temp_dir().join(format!(
+            "compatforge-wine-other-windows-cleanup-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let other_windows = other_directory.join("drive_c/windows");
+        let other_system32 = other_windows.join("system32");
+        std::fs::create_dir_all(&other_system32).unwrap();
+        std::fs::write(other_system32.join("ntdll.dll"), b"marker").unwrap();
+
+        let mut client = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::supervisor_helper", "--nocapture"])
+            .current_dir(&windows)
+            .env_clear()
+            .env("COMPATFORGE_PROCESS_TEST_HELPER", "sleep")
+            .spawn()
+            .unwrap();
+        let mut other_client = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::supervisor_helper", "--nocapture"])
+            .current_dir(&other_windows)
+            .env_clear()
+            .env("COMPATFORGE_PROCESS_TEST_HELPER", "sleep")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed = false;
+        while Instant::now() < deadline {
+            let output = Command::new("/usr/sbin/lsof")
+                .args(["-t", "--"])
+                .arg(&windows)
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.parse::<u32>().ok() == Some(client.id()))
+            {
+                observed = true;
+                break;
+            }
+            thread::sleep(PROCESS_POLL_INTERVAL);
+        }
+        assert!(observed, "detached Wine client did not retain the windows directory");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut other_observed = false;
+        while Instant::now() < deadline {
+            let output = Command::new("/usr/sbin/lsof")
+                .args(["-t", "--"])
+                .arg(&other_windows)
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.parse::<u32>().ok() == Some(other_client.id()))
+            {
+                other_observed = true;
+                break;
+            }
+            thread::sleep(PROCESS_POLL_INTERVAL);
+        }
+        assert!(
+            other_observed,
+            "unrelated Wine client did not retain the other windows directory"
+        );
+
+        platform::force_kill_wine_prefix_clients(&directory).unwrap();
+        assert!(
+            client.try_wait().unwrap().is_none(),
+            "holding a prefix directory alone does not identify a Wine client"
+        );
+        client.kill().unwrap();
+        client.wait().unwrap();
+        assert!(
+            other_client.try_wait().unwrap().is_none(),
+            "cleanup crossed into an unrelated Wine prefix"
+        );
+        other_client.kill().unwrap();
+        other_client.wait().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(other_directory).unwrap();
+    }
+
     #[test]
     fn runtime_events_round_trip_as_versioned_json() {
         let event = RuntimeEvent {

@@ -165,6 +165,9 @@ async function syncMaximizedState(): Promise<void> {
     render();
   }
 }
+let lastRenderedMarkup: string | null = null;
+let polling = false;
+let searchComposing = false;
 
 function escapeHtml(value: unknown): string {
   return String(value)
@@ -338,9 +341,9 @@ function modalContent(): string {
     <dl class="detail-list"><div><dt>启动入口</dt><dd>${escapeHtml(app.launchers[0]?.executable ?? "—")}</dd></div><div><dt>兼容等级</dt><dd>${escapeHtml(app.compatibilityRating)}</dd></div><div><dt>启动模式</dt><dd>${summary.installed ? "bottleInPlace" : "immutableArtifact"}</dd></div><div><dt>当前状态</dt><dd>${statusLabel(summary.status)}</dd></div></dl><footer><button class="secondary-button" data-action="close-modal">关闭</button>${primary}</footer></section></div>`;
 }
 
-function render(): void {
+function renderMarkup(): string {
   const active = activeJobs();
-  root.innerHTML = `<div class="window-shell"><header class="titlebar"><div class="brand"><span class="brand-mark" aria-hidden="true"><i></i></span><h1>${navigation.find((item) => item.id === currentView)?.label}</h1></div>
+  return `<div class="window-shell"><header class="titlebar"><div class="brand"><span class="brand-mark" aria-hidden="true"><i></i></span><h1>${navigation.find((item) => item.id === currentView)?.label}</h1></div>
     <button class="runtime-pill ${runtime.runtimeReady ? "ready" : ""}" data-action="go-runtime"><i></i><span>${runtime.runtimeReady ? "运行环境就绪" : "等待运行环境"}</span></button><div class="titlebar-spacer"></div>
     <label class="search-box"><span></span><input id="app-search" type="search" value="${escapeHtml(searchText)}" placeholder="搜索应用" /></label>
     <button class="toolbar-button" data-action="refresh" aria-label="刷新">↻</button><div class="menu-anchor"><button class="toolbar-button menu-button" data-action="toggle-menu">•••</button>${menuOpen ? `<div class="popover-menu"><button data-action="open-settings">设置…</button><button data-action="go-runtime">兼容环境</button><button data-action="go-jobs">自动化记录</button><hr><button data-action="cancel-all" ${active.length ? "" : "disabled"}>终止所有任务</button></div>` : ""}</div>
@@ -349,6 +352,31 @@ function render(): void {
     ${currentView === "applications" ? `<div class="filter-bar"><div class="filters">${filters.map((filter) => `<button data-action="filter" data-filter="${filter.id}" class="${currentFilter === filter.id ? "selected" : ""}">${filter.label}</button>`).join("")}</div><button class="sort-button" data-action="sort">名称 <span>${sortDirection === "asc" ? "⌃" : "⌄"}</span></button></div>` : `<div class="context-strip">${escapeHtml(runtime.runtimeStatus)}</div>`}
     <main id="main-content">${viewContent()}</main><footer class="status-bar"><span><i class="${active.length ? "running" : ""}"></i>${applications.length} 个应用 · ${active.length} 个活动任务</span><div><button data-action="refresh">↻&nbsp; 刷新 API</button><span class="footer-divider"></span><button class="terminate-link" data-action="cancel-all" ${active.length ? "" : "disabled"}>⊙&nbsp; 全部终止</button></div></footer>
     ${busy ? '<div class="busy-indicator"><span></span><em>正在处理…</em></div>' : ""}${transientError || runtime.error ? `<div class="error-toast"><div><strong>操作未完成</strong><p>${escapeHtml(transientError || runtime.error)}</p></div><button data-action="dismiss-error">×</button></div>` : ""}${modalContent()}</div>`;
+}
+
+function render(): void {
+  if (searchComposing) return;
+  const markup = renderMarkup();
+  if (markup === lastRenderedMarkup) return;
+
+  const searchInput = document.activeElement instanceof HTMLInputElement
+    && document.activeElement.id === "app-search"
+    ? document.activeElement
+    : null;
+  const selectionStart = searchInput?.selectionStart ?? null;
+  const selectionEnd = searchInput?.selectionEnd ?? null;
+  root.innerHTML = markup;
+  lastRenderedMarkup = markup;
+
+  if (searchInput) {
+    const nextSearchInput = root.querySelector<HTMLInputElement>("#app-search");
+    if (nextSearchInput) {
+      nextSearchInput.focus({ preventScroll: true });
+      if (selectionStart !== null && selectionEnd !== null) {
+        nextSearchInput.setSelectionRange(selectionStart, selectionEnd);
+      }
+    }
+  }
 }
 
 function jobKindLabel(kind: JobRecord["kind"]): string {
@@ -390,7 +418,18 @@ async function perform(action: () => Promise<void>): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
-  runtime = await invoke<RuntimeSnapshot>("bootstrap_runtime");
+  try {
+    runtime = await invoke<RuntimeSnapshot>("bootstrap_runtime");
+  } catch (error) {
+    // Rust records bootstrap failures in its snapshot. Refresh it before the
+    // caller renders so a failed retry cannot leave the old waiting state.
+    try {
+      runtime = await invoke<RuntimeSnapshot>("state_snapshot");
+    } catch {
+      // Keep the original bootstrap error when the recovery snapshot fails too.
+    }
+    throw error;
+  }
   await refreshData();
 }
 
@@ -405,9 +444,33 @@ async function submitJob(appId: string, kind: JobRecord["kind"], executablePath?
   await refreshData();
 }
 
+root.addEventListener("compositionstart", (event) => {
+  if ((event.target as HTMLInputElement).id === "app-search") searchComposing = true;
+});
+root.addEventListener("compositionend", (event) => {
+  const input = event.target as HTMLInputElement;
+  if (input.id !== "app-search") return;
+  searchComposing = false;
+  searchText = input.value;
+  currentView = "applications";
+  render();
+});
+
 root.addEventListener("input", (event) => {
   const input = event.target as HTMLInputElement;
-  if (input.id === "app-search") { searchText = input.value; const main = document.querySelector<HTMLElement>("#main-content"); if (main) main.innerHTML = applicationsView(); }
+  if (input.id === "app-search") {
+    searchText = input.value;
+    if (currentView !== "applications") {
+      currentView = "applications";
+      render();
+      return;
+    }
+    const main = document.querySelector<HTMLElement>("#main-content");
+    if (main) {
+      main.innerHTML = applicationsView();
+      lastRenderedMarkup = renderMarkup();
+    }
+  }
 });
 
 root.addEventListener("mousedown", (event) => {
@@ -465,9 +528,11 @@ async function start(): Promise<void> {
     transientError = String(error);
   }
   render();
-  window.setInterval(async () => {
+  async function pollActiveJobs(): Promise<void> {
+    if (polling || busy) return;
     const active = activeJobs();
-    if (!active.length || busy) return;
+    if (!active.length) return;
+    polling = true;
     try {
       for (const job of active) await api("jobs.poll", { id: job.id, timeoutMilliseconds: 0 });
       await refreshData();
@@ -475,8 +540,11 @@ async function start(): Promise<void> {
     } catch (error) {
       transientError = String(error);
       render();
+    } finally {
+      polling = false;
     }
-  }, 300);
+  }
+  window.setInterval(() => { void pollActiveJobs(); }, 300);
 }
 
 void start();

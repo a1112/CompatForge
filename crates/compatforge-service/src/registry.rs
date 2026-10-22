@@ -362,7 +362,7 @@ fn baseline_applications() -> [ApplicationDefinition; 3] {
             "gui-7zip",
             "7z2601-x64.exe",
             "d64a0468f5b5b0b0fc5b2188450bcd655b70809d97b1c4535f2884635094377d",
-            "/S",
+            &["/S"],
             "7zFM.exe",
             "Program Files/7-Zip/7zFM.exe",
         ),
@@ -374,7 +374,7 @@ fn baseline_applications() -> [ApplicationDefinition; 3] {
             "gui-sumatrapdf",
             "SumatraPDF-3.6.1-64-install.exe",
             "1eee71cccd2ea6e94d5bcea54ee2f759844da3e1a0ee2f6045035b1d17b94381",
-            "-silent",
+            &["-silent", "-all-users"],
             "SumatraPDF.exe",
             "Program Files/SumatraPDF/SumatraPDF.exe",
         ),
@@ -386,7 +386,7 @@ fn baseline_applications() -> [ApplicationDefinition; 3] {
             "gui-notepad-plus-plus",
             "npp.8.9.6.2.Installer.x64.exe",
             "7c243203265ce8fdac76c839bf744ae35dcf620760eb97c2ea279af498560e45",
-            "/S",
+            &["/S"],
             "notepad++.exe",
             "Program Files/Notepad++/notepad++.exe",
         ),
@@ -402,7 +402,7 @@ fn baseline_application(
     bottle_id: &str,
     installer_name: &str,
     installer_sha256: &str,
-    installer_argument: &str,
+    installer_arguments: &[&str],
     executable_name: &str,
     executable: &str,
 ) -> ApplicationDefinition {
@@ -417,7 +417,7 @@ fn baseline_application(
         installer: Some(InstallerDefinition {
             file_name: installer_name.into(),
             sha256: Some(installer_sha256.into()),
-            arguments: vec![installer_argument.into()],
+            arguments: installer_arguments.iter().map(|argument| (*argument).into()).collect(),
         }),
         launchers: vec![LauncherDefinition {
             id: "main".into(),
@@ -592,6 +592,35 @@ mod tests {
         assert_eq!(registry.list_archives().unwrap(), vec![archive.clone()]);
         let restored = registry.restore_bottle(&archive.archive_id).unwrap();
         assert_eq!(restored.id, "gui-7zip");
+    }
+
+    #[test]
+    fn seeded_sumatra_definition_matches_all_users_launcher_layout() {
+        let (service_root, storage_root) = roots("sumatra-definition");
+        let registry = Registry::new(service_root, storage_root.clone()).unwrap();
+        registry.seed_defaults().unwrap();
+
+        let application = registry.get_application("sumatrapdf").unwrap().application;
+        let installer = application.installer.as_ref().unwrap();
+        assert_eq!(installer.arguments, ["-silent", "-all-users"]);
+
+        let launcher = application.launchers.first().unwrap();
+        assert_eq!(launcher.executable, "Program Files/SumatraPDF/SumatraPDF.exe");
+        let launcher_path = registry.launcher_path(&application, launcher);
+        assert_eq!(
+            launcher_path,
+            storage_root
+                .join("bottles")
+                .join("gui-sumatrapdf")
+                .join("prefix")
+                .join("drive_c")
+                .join("Program Files/SumatraPDF/SumatraPDF.exe")
+        );
+        assert!(!registry.application_installed(&application));
+
+        fs::create_dir_all(launcher_path.parent().unwrap()).unwrap();
+        fs::write(&launcher_path, b"sumatra fixture").unwrap();
+        assert!(registry.application_installed(&application));
     }
 
     #[test]
