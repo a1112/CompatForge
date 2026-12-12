@@ -1,6 +1,50 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! Native desktop corners. Windows owns the exact radius; macOS uses 10 points.
+//! Native titlebar controls and desktop corners.
+#[cfg(target_os = "macos")]
+pub mod main_window;
+
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_void};
+
+#[cfg(target_os = "macos")]
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn sel_registerName(name: *const c_char) -> *mut c_void;
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
+    fn objc_msgSend();
+}
+
+/// Keeps the application's titlebar controls as the only visible set on macOS.
+#[cfg(target_os = "macos")]
+pub fn hide_titlebar_buttons<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let owned = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let Ok(handle) = owned.ns_window() else {
+            return;
+        };
+        const CLOSE_BUTTON: usize = 0;
+        const MINIATURIZE_BUTTON: usize = 1;
+        const ZOOM_BUTTON: usize = 2;
+        // SAFETY: AppKit owns the window and its buttons throughout this callback.
+        // NSWindowButton uses NSUInteger and setHidden: takes an Objective-C BOOL.
+        unsafe {
+            let standard_button: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let set_hidden: unsafe extern "C" fn(*mut c_void, *mut c_void, bool) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let standard_button_selector = sel_registerName(c"standardWindowButton:".as_ptr());
+            let set_hidden_selector = sel_registerName(c"setHidden:".as_ptr());
+            for kind in [CLOSE_BUTTON, MINIATURIZE_BUTTON, ZOOM_BUTTON] {
+                let button = standard_button(handle, standard_button_selector, kind);
+                if !button.is_null() {
+                    set_hidden(button, set_hidden_selector, true);
+                }
+            }
+        }
+    });
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn square(maximized: bool, fullscreen: bool) -> bool {
     maximized || fullscreen
@@ -38,13 +82,6 @@ pub fn apply<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let radius = if square(maximized, fullscreen) { 0.0 } else { 10.0 };
     let owned = window.clone();
     let _ = window.run_on_main_thread(move || {
-        use std::ffi::{c_char, c_void};
-        #[link(name = "objc")]
-        unsafe extern "C" {
-            fn sel_registerName(name: *const c_char) -> *mut c_void;
-            fn objc_getClass(name: *const c_char) -> *mut c_void;
-            fn objc_msgSend();
-        }
         let Ok(handle) = owned.ns_window() else {
             return;
         };

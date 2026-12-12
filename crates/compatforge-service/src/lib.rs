@@ -13,7 +13,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fmt;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use model::{
@@ -23,10 +24,31 @@ pub use model::{
     LauncherDefinition, ModelError, ServiceConfig, ServiceRequest, ServiceResponse, ServiceSettings, WindowsVersion,
 };
 
-use compatforge_domain::{CoreConfig, SCHEMA_VERSION_V1};
+use compatforge_domain::{CoreConfig, LaunchPlan, LaunchRequest, SCHEMA_VERSION_V1};
+use compatforge_inspect::{inspect_path, InspectionError, PeInspectionReport};
+use compatforge_orchestrator::{PlanError, PolicyEngine};
+
+/// Inspect a file selected by the local caller using the process's filesystem permissions.
+pub fn inspect_executable(path: &Path) -> Result<PeInspectionReport, ServiceError> {
+    inspect_path(path).map_err(|error| {
+        let io_kind = match &error {
+            InspectionError::Filesystem { source, .. } | InspectionError::FileHandle { source, .. } => {
+                Some(source.kind())
+            }
+            _ => None,
+        };
+        ServiceError::Inspection { error, io_kind }
+    })
+}
+
+/// Compute the same policy decision as the CLI, without preparing or running the executable.
+pub fn compile_launch_plan(config: &CoreConfig, request: &LaunchRequest) -> Result<LaunchPlan, ServiceError> {
+    PolicyEngine::compile(config, request).map_err(ServiceError::Planning)
+}
 
 pub struct AutomationService {
     registry: Arc<Registry>,
+    core_config: Arc<CoreConfig>,
     jobs: JobManager,
 }
 
@@ -44,8 +66,13 @@ impl AutomationService {
             .map_err(ServiceError::Registry)?,
         );
         registry.recover_interrupted_jobs().map_err(ServiceError::Registry)?;
-        let jobs = JobManager::new(Arc::clone(&registry), core_config);
-        Ok(Self { registry, jobs })
+        let core_config = Arc::new(core_config);
+        let jobs = JobManager::new(Arc::clone(&registry), Arc::clone(&core_config));
+        Ok(Self {
+            registry,
+            core_config,
+            jobs,
+        })
     }
 
     pub fn seed_default_applications(&self) -> Result<(), ServiceError> {
@@ -146,9 +173,36 @@ impl AutomationService {
         self.jobs.assess(id, assessment).map_err(ServiceError::Job)
     }
 
+    /// Dispatch requests from the trusted local process that owns this service.
     pub fn call(&self, request: ServiceRequest) -> Result<ServiceResponse, ServiceError> {
+        self.dispatch(request, true)
+    }
+
+    /// Dispatch packaged desktop requests under the existing WebView file-access boundary.
+    pub fn call_from_desktop(&self, request: ServiceRequest) -> Result<ServiceResponse, ServiceError> {
+        self.dispatch(request, false)
+    }
+
+    fn dispatch(
+        &self,
+        request: ServiceRequest,
+        allow_host_file_inspection: bool,
+    ) -> Result<ServiceResponse, ServiceError> {
         request.validate().map_err(ServiceError::Model)?;
         let result = match request.operation.as_str() {
+            "executables.inspect" => {
+                if !allow_host_file_inspection {
+                    return Err(ServiceError::PermissionDenied(
+                        "host file inspection requires a trusted local caller",
+                    ));
+                }
+                let payload: model::ExecutableInspectionPayload = parse_payload(request.payload)?;
+                to_value(inspect_executable(&payload.path)?)?
+            }
+            "launch.plan" => {
+                let payload: LaunchRequest = parse_payload(request.payload)?;
+                to_value(compile_launch_plan(&self.core_config, &payload)?)?
+            }
             "applications.seed-defaults" => {
                 self.seed_default_applications()?;
                 json!({ "seeded": true })
@@ -233,11 +287,17 @@ fn to_value<T: Serialize>(value: T) -> Result<Value, ServiceError> {
 pub enum ServiceError {
     Invalid(String),
     NotFound(&'static str),
+    PermissionDenied(&'static str),
     Conflict(&'static str),
     Model(ModelError),
     Registry(RegistryError),
     Job(JobError),
     Json(serde_json::Error),
+    Inspection {
+        error: InspectionError,
+        io_kind: Option<ErrorKind>,
+    },
+    Planning(PlanError),
 }
 
 impl ServiceError {
@@ -245,10 +305,32 @@ impl ServiceError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Invalid(_) | Self::Model(_) | Self::Json(_) => "invalid-request",
-            Self::NotFound(_) => "not-found",
-            Self::Conflict(_) => "conflict",
-            Self::Registry(RegistryError::NotFound(_)) | Self::Job(JobError::NotFound(_)) => "not-found",
-            Self::Registry(RegistryError::Conflict(_)) | Self::Job(JobError::Conflict(_)) => "conflict",
+            Self::PermissionDenied(_) => "permission-denied",
+            Self::NotFound(_) | Self::Registry(RegistryError::NotFound(_)) | Self::Job(JobError::NotFound(_)) => {
+                "not-found"
+            }
+            Self::Conflict(_) | Self::Registry(RegistryError::Conflict(_)) | Self::Job(JobError::Conflict(_)) => {
+                "conflict"
+            }
+            Self::Inspection { error, io_kind } => match (error, io_kind) {
+                (_, Some(ErrorKind::PermissionDenied)) => "permission-denied",
+                (_, Some(ErrorKind::NotFound)) => "not-found",
+                (InspectionError::RelativePath(_), _) | (_, Some(ErrorKind::InvalidInput)) => "invalid-request",
+                (InspectionError::ChangedDuringRead, _) => "conflict",
+                (_, None) => "invalid-executable",
+                _ => "service-failed",
+            },
+            Self::Planning(error) => match error {
+                PlanError::InvalidConfig(_) | PlanError::InvalidRequest(_) | PlanError::InvalidHostPath(_) => {
+                    "invalid-request"
+                }
+                PlanError::NoCompatibleRuntime
+                | PlanError::MissingRuntimeBinding(_)
+                | PlanError::NoCompatibleTranslator
+                | PlanError::NoCompatibleGraphicsBackend
+                | PlanError::MissingRequiredCapability(_) => "provider-unavailable",
+                _ => "service-failed",
+            },
             Self::Registry(_) | Self::Job(_) => "service-failed",
         }
     }
@@ -259,11 +341,13 @@ impl fmt::Display for ServiceError {
         match self {
             Self::Invalid(message) => formatter.write_str(message),
             Self::NotFound(message) => write!(formatter, "{message} not found"),
-            Self::Conflict(message) => formatter.write_str(message),
+            Self::PermissionDenied(message) | Self::Conflict(message) => formatter.write_str(message),
             Self::Model(error) => write!(formatter, "{error}"),
             Self::Registry(error) => write!(formatter, "{error}"),
             Self::Job(error) => write!(formatter, "{error}"),
             Self::Json(error) => write!(formatter, "invalid service payload: {error}"),
+            Self::Inspection { error, .. } => error.fmt(formatter),
+            Self::Planning(error) => error.fmt(formatter),
         }
     }
 }
@@ -293,6 +377,47 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn desktop_uses_the_same_plan_but_cannot_inspect_an_arbitrary_host_file() {
+        let service = service();
+        let executable = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hello-x86_64.exe");
+        let inspection = ServiceRequest {
+            schema_version: SCHEMA_VERSION_V1.into(),
+            request_id: "inspection".into(),
+            operation: "executables.inspect".into(),
+            payload: json!({ "path": executable }),
+        };
+        assert_eq!(
+            service.call_from_desktop(inspection.clone()).unwrap_err().code(),
+            "permission-denied"
+        );
+        let local = service.call(inspection).unwrap();
+        assert_eq!(
+            local.result,
+            serde_json::to_value(inspect_executable(&executable).unwrap()).unwrap()
+        );
+
+        let mut plan: LaunchRequest =
+            serde_json::from_str(include_str!("../../../examples/launch-request.json")).unwrap();
+        plan.executable.path = executable.to_string_lossy().into_owned();
+        let request = ServiceRequest {
+            schema_version: SCHEMA_VERSION_V1.into(),
+            request_id: "plan".into(),
+            operation: "launch.plan".into(),
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let desktop = service.call_from_desktop(request.clone()).unwrap();
+        assert_eq!(desktop, service.call(request).unwrap());
+        assert_eq!(
+            desktop.result,
+            serde_json::to_value(compile_launch_plan(&service.core_config, &plan).unwrap()).unwrap()
+        );
+        assert!(service.list_jobs().unwrap().is_empty());
+        assert!(!Path::new(&service.core_config.storage_root)
+            .join("guest-artifacts")
+            .exists());
     }
 
     #[test]

@@ -32,7 +32,7 @@ def main() -> int:
     if len(sys.argv) != 2:
         print("usage: smoke.py <CompatForge executable>", file=sys.stderr)
         return 2
-    executable = Path(sys.argv[1])
+    executable = Path(sys.argv[1]).absolute()
     if not executable.is_file():
         print(f"application executable is missing: {executable}", file=sys.stderr)
         return 2
@@ -50,6 +50,9 @@ def main() -> int:
         )
     except subprocess.TimeoutExpired:
         print("CompatForge Tauri smoke did not exit within 20 seconds", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"could not launch CompatForge Tauri smoke: {error}", file=sys.stderr)
         return 1
     if result.returncode != 0:
         print(result.stdout, file=sys.stderr, end="")

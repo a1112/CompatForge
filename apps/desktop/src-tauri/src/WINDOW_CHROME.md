@@ -2,8 +2,12 @@
 
 `project_window_chrome::init()` installs the shared Tauri 2 desktop adapter.
 Mobile builds contain an empty plugin. Native decorated windows retain their own
-chrome; only frameless, resizable windows get the eight resize edges. Maximized
-and fullscreen windows have no active resize edges.
+chrome. Frameless, resizable Windows and Linux windows get eight web resize
+edges. Maximized and fullscreen windows have no active web resize edges. The
+macOS main window uses an AppKit overlay title bar and native resize border.
+AppKit tracks the regular frame for the system Fill action and the app's own
+maximize and restore button. The main window hides the native title bar buttons
+to keep one visible set of window controls.
 
 ## Title bars
 
@@ -42,9 +46,10 @@ Windows 11: DWM ROUND preference, native system radius and shadow. Maximized and
 fullscreen use DONOTROUND. DWM may decline rounding on unsupported Windows,
 per-pixel layered windows, remote/virtual sessions or snapped windows. No GDI
 region fallback is installed because that disables DWM antialiasing/shadows.
-macOS: decorated windows remain system-owned; frameless NSWindow content is
-clipped by its native CALayer at 10 points (zero when maximized/fullscreen), on
-the AppKit main thread. Linux outer geometry remains compositor-owned.
+macOS: AppKit clips decorated windows, including the main window and settings.
+Frameless NSWindow content is clipped by its native CALayer at 10 points (zero
+when maximized/fullscreen), on the AppKit main thread. Linux outer geometry
+remains compositor-owned.
 Frameless web content uses matching 8px (Windows/Linux) / 10px (macOS) clipping,
 with --project-window-radius available to application styles. Mobile unchanged.
 

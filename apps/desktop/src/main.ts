@@ -393,12 +393,19 @@ function isTitlebarDragTarget(target: EventTarget | null): boolean {
 
 async function refreshData(): Promise<void> {
   if (!runtime.runtimeReady) return;
-  [applications, bottles, jobs, uiSettings] = await Promise.all([
+  const requests = [
     api<ApplicationSummary[]>("applications.list"),
     api<BottleSummary[]>("bottles.list"),
     api<JobRecord[]>("jobs.list"),
     api<UiSettings>("settings.get"),
-  ]);
+  ] as const;
+  try {
+    [applications, bottles, jobs, uiSettings] = await Promise.all(requests);
+  } catch (error) {
+    // Hold the polling guard until every request in this batch has settled.
+    await Promise.allSettled(requests);
+    throw error;
+  }
   document.documentElement.classList.toggle("reduced-motion", uiSettings.reducedMotion);
   document.documentElement.classList.toggle("compact-grid", uiSettings.compactApplicationGrid);
 }
@@ -487,7 +494,7 @@ root.addEventListener("click", async (event) => {
     try {
       if (action === "window-minimize") await appWindow.minimize();
       else if (action === "window-toggle-maximize") {
-        await appWindow.toggleMaximize();
+        await invoke("toggle_main_window_maximize");
         await syncMaximizedState();
       } else await appWindow.close();
     } catch (error) {
@@ -519,6 +526,13 @@ root.addEventListener("click", async (event) => {
 
 async function start(): Promise<void> {
   render();
+  void invoke<boolean>("main_window_stage", { phase: "mounted" }).then((trace) => {
+    if (trace) {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        void invoke("main_window_stage", { phase: "animationFrame" }).catch(() => {});
+      }));
+    }
+  }).catch(() => {});
   void appWindow.onResized(() => { void syncMaximizedState(); });
   await syncMaximizedState();
   try {

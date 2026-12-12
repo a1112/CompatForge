@@ -248,6 +248,8 @@ fn state_snapshot(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String>
 
 #[tauri::command]
 async fn bootstrap_runtime(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
+    #[cfg(target_os = "macos")]
+    project_window_chrome::trace(format_args!("runtime-bootstrap-start"));
     let _bootstrap = state.bootstrap.lock().map_err(|_| "Bootstrap 状态锁已损坏")?;
     let (runtime_store_root, storage_root, service_root, runtime_override) = {
         let runtime = lock_runtime(&state)?;
@@ -264,6 +266,8 @@ async fn bootstrap_runtime(state: State<'_, AppState>) -> Result<RuntimeSnapshot
         &service_root,
         runtime_override.as_ref(),
     );
+    #[cfg(target_os = "macos")]
+    project_window_chrome::trace(format_args!("runtime-bootstrap-finished ready={}", result.is_ok()));
     let mut runtime = lock_runtime(&state)?;
     match result {
         Ok(result) => {
@@ -284,7 +288,7 @@ async fn bootstrap_runtime(state: State<'_, AppState>) -> Result<RuntimeSnapshot
 
 #[tauri::command]
 async fn service_call(request: ServiceRequest, state: State<'_, AppState>) -> Result<ServiceResponse, String> {
-    service(&state)?.call(request).map_err(|error| error.to_string())
+    service(&state)?.call_from_desktop(request).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -313,7 +317,60 @@ fn open_settings(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MainWindowStage {
+    Mounted,
+    AnimationFrame,
+}
+
+#[tauri::command]
+fn main_window_stage(window: tauri::WebviewWindow, phase: MainWindowStage) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("此命令仅适用于主窗口".into());
+    }
+    #[cfg(target_os = "macos")]
+    match phase {
+        MainWindowStage::Mounted => {
+            let trace = project_window_chrome::trace(format_args!("frontend-mounted"));
+            window
+                .state::<project_window_chrome::MacosMainWindow>()
+                .present(&window, "frontend-mounted")
+                .map_err(|error| error.to_string())?;
+            Ok(trace)
+        }
+        MainWindowStage::AnimationFrame => Ok(project_window_chrome::trace(format_args!("frontend-animation-frame"))),
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = phase;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn toggle_main_window_maximize(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("此命令仅适用于主窗口".into());
+    }
+    #[cfg(target_os = "macos")]
+    let result = window.state::<project_window_chrome::MacosMainWindow>().toggle_zoom(&window);
+    #[cfg(not(target_os = "macos"))]
+    let result = window.is_maximized().and_then(|maximized| {
+        if maximized {
+            window.unmaximize()
+        } else {
+            window.maximize()
+        }
+    });
+    result.map_err(|error| error.to_string())
+}
+
 fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if !app.state::<project_window_chrome::MacosMainWindow>().presenting() {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -487,7 +544,13 @@ where
     S: Into<OsString>,
 {
     let options = DesktopLaunchOptions::parse(arguments)?;
-    let application = tauri::Builder::default()
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = project_window_chrome::with_native_main_frame(context);
+    let application = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let application = application.manage(project_window_chrome::MacosMainWindow::default());
+    let application = application
         .plugin(project_window_chrome::init())
         .plugin(project_resource_monitor::init())
         .plugin(tauri_plugin_dialog::init())
@@ -499,6 +562,11 @@ where
             let root = runtime.acceptance_root.as_deref().unwrap_or(&default_root);
             std::fs::create_dir_all(root)?;
             app.manage(AppState::new(runtime));
+            #[cfg(target_os = "macos")]
+            {
+                project_window_chrome::trace(format_args!("native-setup"));
+                project_window_chrome::schedule_startup_fallback(app.handle());
+            }
             if smoke_mode {
                 println!("COMPATFORGE_TAURI_SMOKE_READY");
                 let handle = app.handle().clone();
@@ -515,9 +583,11 @@ where
             bootstrap_runtime,
             service_call,
             clear_error,
-            open_settings
+            open_settings,
+            main_window_stage,
+            toggle_main_window_maximize
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .map_err(|_| DESKTOP_LAUNCH_FAILED)?;
 
     application.run(|app_handle, event| match event {

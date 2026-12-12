@@ -106,7 +106,10 @@ function bottlesPane(): string {
 function automationPane(): string {
   if (!settings) return loadingCard();
   const currentSettings = settings;
-  return `${paneHeader("自动化", "控制无界面调试任务的并发和失败恢复。")}<section class="settings-card">${row("最大并行任务", "同一服务进程允许同时运行的 install、launch 或试验任务。", `<select data-number-setting="maximumParallelJobs">${[1, 2, 4, 8, 16].map((value) => `<option value="${value}" ${currentSettings.maximumParallelJobs === value ? "selected" : ""}>${value}</option>`).join("")}</select>`)}${row("失败时自动回滚", "适配事务失败后优先恢复上一个已验证状态。", switchControl("automaticRollback", currentSettings.automaticRollback))}</section><section class="settings-stat"><strong>${jobs.filter((job) => !["succeeded", "failed", "cancelled"].includes(job.status)).length}</strong><span>当前活动任务</span><strong>${jobs.length}</strong><span>已持久化任务</span></section>`;
+  const concurrencyOptions = Array.from({ length: 16 }, (_, index) => index + 1)
+    .map((value) => `<option value="${value}"${currentSettings.maximumParallelJobs === value ? " selected" : ""}>${value}</option>`)
+    .join("");
+  return `${paneHeader("自动化", "控制无界面调试任务的并发和失败恢复。")}<section class="settings-card">${row("最大并行任务", "同一服务进程允许同时运行的 install、launch 或试验任务。", `<select data-number-setting="maximumParallelJobs">${concurrencyOptions}</select>`)}${row("失败时自动回滚", "适配事务失败后优先恢复上一个已验证状态。", switchControl("automaticRollback", currentSettings.automaticRollback))}</section><section class="settings-stat"><strong>${jobs.filter((job) => !["succeeded", "failed", "cancelled"].includes(job.status)).length}</strong><span>当前活动任务</span><strong>${jobs.length}</strong><span>已持久化任务</span></section>`;
 }
 
 function diagnosticsPane(): string {
@@ -140,9 +143,13 @@ function paneContent(): string {
   return generalPane();
 }
 
-function render(): void {
+function paneLinks(): string {
   const visiblePanes = panes.filter((item) => `${item.label} ${item.hint}`.toLowerCase().includes(searchText.toLowerCase()));
-  root.innerHTML = `<div class="settings-window"><aside class="settings-sidebar"><div class="settings-drag-region"></div><label class="settings-search"><span>⌕</span><input type="search" placeholder="搜索" value="${escapeHtml(searchText)}" /></label><div class="settings-product"><span class="settings-app-icon">CF</span><div><strong>CompatForge</strong><small>API 0.12 · ABI 1</small></div></div><nav>${visiblePanes.map((item) => `<button data-pane="${item.id}" class="${pane === item.id ? "selected" : ""}"><i>${item.icon}</i><span><strong>${item.label}</strong><small>${item.hint}</small></span></button>`).join("")}</nav></aside><main class="settings-content"><div class="settings-content-drag"></div>${paneContent()}</main>${busy ? '<div class="settings-saving"><span></span>正在保存…</div>' : ""}${errorText ? `<div class="settings-error">${escapeHtml(errorText)}<button data-dismiss-error>×</button></div>` : ""}</div>`;
+  return visiblePanes.map((item) => `<button data-pane="${item.id}" class="${pane === item.id ? "selected" : ""}"><i>${item.icon}</i><span><strong>${item.label}</strong><small>${item.hint}</small></span></button>`).join("");
+}
+
+function render(): void {
+  root.innerHTML = `<div class="settings-window"><aside class="settings-sidebar"><div class="settings-drag-region"></div><label class="settings-search"><span>⌕</span><input id="settings-search-input" type="search" placeholder="搜索" value="${escapeHtml(searchText)}" /></label><div class="settings-product"><span class="settings-app-icon">CF</span><div><strong>CompatForge</strong><small>API 0.12 · ABI 1</small></div></div><nav>${paneLinks()}</nav></aside><main class="settings-content"><div class="settings-content-drag"></div>${paneContent()}</main>${busy ? '<div class="settings-saving"><span></span>正在保存…</div>' : ""}${errorText ? `<div class="settings-error">${escapeHtml(errorText)}<button data-dismiss-error>×</button></div>` : ""}</div>`;
 }
 
 async function loadAll(): Promise<void> {
@@ -175,7 +182,10 @@ root.addEventListener("mousedown", (event) => {
 
 root.addEventListener("input", (event) => {
   const input = event.target as HTMLInputElement;
-  if (input.closest(".settings-search")) { searchText = input.value; render(); }
+  if (input.id !== "settings-search-input") return;
+  searchText = input.value;
+  const navigation = root.querySelector(".settings-sidebar nav");
+  if (navigation) navigation.innerHTML = paneLinks();
 });
 
 root.addEventListener("change", async (event) => {

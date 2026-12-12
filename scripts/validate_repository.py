@@ -157,6 +157,7 @@ BOTTLE_MIGRATION_SCHEMA_NAMES = frozenset(
         "service-config.schema.json",
         "service-request.schema.json",
         "service-response.schema.json",
+        "service-session-error.schema.json",
         "service-settings.schema.json",
     }
 )

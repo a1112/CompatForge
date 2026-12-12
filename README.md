@@ -92,6 +92,8 @@ cargo run -p compatforge-cli -- plan \
   examples/launch-request.json
 ```
 
+文件检查和计划预览也可经 `api-session` 以 JSONL 调用。传统 `inspect` 和 `plan` 支持在命令前加 `--json-errors` 获取稳定的错误代码。[版本化契约与独立 Python 示例](docs/architecture/application-service-api.md#文件检查和启动计划)
+
 C/C++ 客户端可使用 `cf_probe_capabilities`、`cf_inspect_executable`、`cf_macos_local_context_create`、Context/plan/process API，以及 `cf_launch_prepare`、PreparedLaunch getter/start/release。Tauri 桌面壳在同一进程内直接调用这些 Rust Core 类型，不重新实现发现或启动策略。`ExecutableRequest.mode` 默认为 `immutableArtifact`；安装后需要保留 Bottle 内相邻 DLL/资源时使用 `bottleInPlace`，Core 会在 spawn 前再次检查 `<storageRoot>/bottles/<bottleId>/prefix/drive_c` 内的普通文件和 SHA-256。Bottle 不是安全沙箱。外部调用方必须先检查 API 版本再解析 additive symbol。
 
 构建 Tauri 桌面壳（Node.js 24、Rust stable、Tauri 2）：
@@ -119,6 +121,10 @@ python tools/run_gui_baseline.py \
   --work-root /absolute/external/gui-evidence \
   --allow-network
 ```
+
+桌面应用页和 `jobs.submit` 的默认 SumatraPDF 安装定义使用 `SumatraPDF-3.6.1-64-install.exe`，SHA-256 为
+`1eee71cccd2ea6e94d5bcea54ee2f759844da3e1a0ee2f6045035b1d17b94381`。上面的 GUI 基线用 `sumatrapdf` 获取
+`SumatraPDF-3.6.1-64.exe` 便携版，供固定的基线验收路径使用。
 
 默认运行只生成 `unverified` 证据。显式人工验收使用只列 required checks 的
 `--interaction-plan`、独立 `--acknowledgement-root` 与 `--round-id`；第二终端 helper 只在应用窗口
@@ -149,6 +155,11 @@ python3 -S -B tools/run_gui_soak.py \
   --compatforge-cli /absolute/path/to/compatforge-cli \
   --cache-root /absolute/external/cache \
   --output-root /absolute/external/soak-60 \
+  --runtime-id crossover \
+  --wine-root /absolute/external/interactive-runtimes/crossover \
+  --wine observer/CompatForgeCrossoverAcceptance.app/Contents/MacOS/wineloader \
+  --wineserver 'runtime/CrossOver-Hosted Application/wineserver' \
+  --version 11.0-8726-g2e2f5fca349 \
   --cycles 60
 ```
 

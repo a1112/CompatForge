@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 import argparse
+import contextlib
+import io
 import json
 import subprocess
 import threading
@@ -352,6 +354,12 @@ EXPECTED_CI_STEP_SURFACES = {
         (
             "Check and build TypeScript frontend",
             "run:npm run build --prefix apps/desktop",
+            "",
+            "",
+        ),
+        (
+            "Test frontend and shared window behavior",
+            "run:npm run test:ui --prefix apps/desktop",
             "",
             "",
         ),
@@ -1044,6 +1052,7 @@ class MacOsDualRuntimeCiContractTests(unittest.TestCase):
         desktop_commands = (
             "npm ci --prefix apps/desktop",
             "npm run build --prefix apps/desktop",
+            "npm run test:ui --prefix apps/desktop",
             "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked",
             "cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings",
             "npm run tauri --prefix apps/desktop -- build --bundles app",
@@ -1156,11 +1165,38 @@ class MacOsDualRuntimeCiContractTests(unittest.TestCase):
     def test_desktop_smoke_launches_only_the_packaged_executable(self) -> None:
         self._assert_smoke_main_contract(desktop_smoke)
 
+    def test_desktop_smoke_anchors_a_bare_executable_name_to_the_current_directory(self) -> None:
+        executable = Path.cwd() / "CompatForge"
+        completed = subprocess.CompletedProcess([], 0, "COMPATFORGE_TAURI_SMOKE_READY\n", "")
+        with (
+            mock.patch.object(desktop_smoke.sys, "argv", ["smoke.py", executable.name]),
+            mock.patch.object(desktop_smoke.Path, "is_file", return_value=True),
+            mock.patch.object(desktop_smoke.subprocess, "run", return_value=completed) as run,
+        ):
+            self.assertEqual(desktop_smoke.main(), 0)
+
+        self.assertEqual(run.call_args.args[0], [str(executable)])
+
+    def test_desktop_smoke_reports_a_launch_error_without_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "CompatForge"
+            executable.write_text("not a runnable executable", encoding="utf-8")
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(desktop_smoke.sys, "argv", ["smoke.py", str(executable)]),
+                mock.patch.object(desktop_smoke.subprocess, "run", side_effect=PermissionError("permission denied")),
+                contextlib.redirect_stderr(stderr),
+            ):
+                self.assertEqual(desktop_smoke.main(), 1)
+
+        self.assertEqual(stderr.getvalue(), "could not launch CompatForge Tauri smoke: permission denied\n")
+
     def test_structured_workflow_oracle_rejects_review_mutants(self) -> None:
         workflow = self._workflow()
         required_commands = (
             "python -S -B -m unittest tests.test_macos_dual_runtime_acceptance -v",
             "python -B scripts/validate_repository.py",
+            "npm run test:ui --prefix apps/desktop",
             "cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings",
             "python -B apps/desktop/tests/smoke.py apps/desktop/src-tauri/target/release/bundle/macos/CompatForge.app/Contents/MacOS/CompatForge",
         )

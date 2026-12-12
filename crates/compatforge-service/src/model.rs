@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub const MAX_APPLICATIONS: usize = 4096;
 pub const MAX_LAUNCHERS: usize = 64;
@@ -429,6 +429,12 @@ pub struct ServiceResponse {
     pub request_id: String,
     pub operation: String,
     pub result: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutableInspectionPayload {
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

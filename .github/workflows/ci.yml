@@ -222,6 +222,8 @@ jobs:
         run: npm ci --prefix apps/desktop
       - name: Check and build TypeScript frontend
         run: npm run build --prefix apps/desktop
+      - name: Test frontend and shared window behavior
+        run: npm run test:ui --prefix apps/desktop
       - name: Check Tauri Rust formatting
         run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
       - name: Test Tauri Rust commands and state

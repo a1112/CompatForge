@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const sourcePath = path.join(directory, "..", "src", "main.ts");
 const source = fs.readFileSync(sourcePath, "utf8");
+const settingsSource = fs.readFileSync(path.join(directory, "..", "src", "settings.ts"), "utf8");
 
 function matchingFunction(sourceText, signature) {
   const start = sourceText.indexOf(signature);
@@ -160,6 +162,39 @@ function pollHarness() {
   return { context, pending };
 }
 
+function settingsHarness() {
+  const listeners = new Map();
+  const navigation = { innerHTML: "" };
+  const root = {
+    innerHTML: "",
+    querySelector: () => navigation,
+    addEventListener: (name, listener) => listeners.set(name, listener),
+  };
+  const sourceText = settingsSource.replace(/^import .*;\n/gm, "").replace("\nvoid start();", "");
+  const context = vm.createContext({ document: { querySelector: () => root }, getCurrentWindow: () => ({}) });
+  vm.runInContext(stripTypeScriptTypes(sourceText), context);
+  return { context, listeners, navigation, root };
+}
+
+test("typing in settings search updates the navigation without replacing the input", () => {
+  const { context, listeners, navigation, root } = settingsHarness();
+  vm.runInContext("render()", context);
+  const initialMarkup = root.innerHTML;
+  listeners.get("input")({
+    target: { id: "settings-search-input", value: "诊断", closest: () => true },
+  });
+  assert.equal(root.innerHTML, initialMarkup);
+  assert.match(navigation.innerHTML, /data-pane="diagnostics"/);
+  assert.doesNotMatch(navigation.innerHTML, /data-pane="general"/);
+});
+
+test("settings renders all valid concurrency values and selects the saved one", () => {
+  const { context } = settingsHarness();
+  const markup = vm.runInContext("settings = { maximumParallelJobs: 3 }; automationPane()", context);
+  assert.equal([...markup.matchAll(/<option value="\d+"/g)].length, 16);
+  assert.match(markup, /<option value="3" selected>3<\/option>/);
+});
+
 test("render skips unchanged markup and restores search focus and selection", () => {
   const harness = renderHarness();
   harness.context.render();
@@ -214,6 +249,32 @@ test("pollActiveJobs is single-flight and releases its guard on success and fail
   harness.pending.shift().resolve();
   await afterFailure;
   assert.equal(harness.context.polling, false);
+});
+
+test("refresh rejection waits for sibling IPC requests", async () => {
+  const pending = new Map();
+  const context = {
+    runtime: { runtimeReady: true },
+    api: (operation) => new Promise((resolve, reject) => pending.set(operation, { resolve, reject })),
+  };
+  const refreshSource = matchingFunction(source, "async function refreshData(): Promise<void>")
+    .replace("async function refreshData(): Promise<void>", "async function refreshData()")
+    .replace(/api<[^>]+>/g, "api")
+    .replace(/\] as const(?=;)/g, "]");
+  const refreshData = vm.runInNewContext(`${refreshSource}; refreshData`, context);
+  const failure = new Error("one request failed");
+  let finished = false;
+  const refresh = refreshData().catch((error) => {
+    finished = true;
+    return error;
+  });
+  pending.get("applications.list").reject(failure);
+  await new Promise((resolve) => setImmediate(resolve));
+  const finishedWhileAnotherRequestWasPending = finished;
+  for (const operation of ["bottles.list", "jobs.list", "settings.get"]) pending.get(operation).resolve([]);
+
+  assert.equal(await refresh, failure);
+  assert.equal(finishedWhileAnotherRequestWasPending, false);
 });
 
 test("render defers replacing the search input until IME composition finishes", () => {

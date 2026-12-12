@@ -1,7 +1,6 @@
-#![cfg_attr(target_os = "macos", allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 
-// Strict macOS mode retains the held-handle verifier primitives while snapshot
-// creation is rejected before access, leaving creation-only helpers unused.
+// Verifier primitives remain available on targets where snapshot creation is unsupported.
 
 use std::ffi::OsStr;
 use std::fs::{File as RawFile, Metadata, OpenOptions};

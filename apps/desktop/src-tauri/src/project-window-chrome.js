@@ -128,6 +128,11 @@
 
     function mount() {
       if (disposed || edges) return;
+      // AppKit owns macOS resize handles. Tao's drag-resize command is unsupported there.
+      if (macos) {
+        void refresh();
+        return;
+      }
       edges = doc.createElement('div');
       edges.id = 'project-window-resize-edges';
       for (const [key, value] of Object.entries({ position: 'fixed', inset: '0', 'pointer-events': 'none', 'z-index': '2147483646', display: 'none' })) edges.style.setProperty(key, value, 'important');

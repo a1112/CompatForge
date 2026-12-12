@@ -6,32 +6,33 @@ use compatforge_domain::{
     CoreConfig, CpuArchitecture, ExecutableMode, ExecutableRequest, LaunchConstraints, LaunchRequest, NetworkPolicy,
     RuntimeEvent, RuntimeEventKind, SCHEMA_VERSION_V1,
 };
-use compatforge_inspect::{inspect_path, PeArchitecture};
+use compatforge_inspect::PeArchitecture;
 use compatforge_orchestrator::PreparedLaunch;
 use compatforge_process::{EventPoll, LaunchHandle, ProcessSupervisor};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct JobManager {
     registry: Arc<Registry>,
-    config: CoreConfig,
+    config: Arc<CoreConfig>,
     active: Mutex<HashMap<String, ActiveJob>>,
 }
 
 struct ActiveJob {
     handle: Arc<LaunchHandle>,
+    poll_lock: Arc<Mutex<()>>,
     record: JobRecord,
     cancel_requested: bool,
 }
 
 impl JobManager {
-    pub(crate) fn new(registry: Arc<Registry>, config: CoreConfig) -> Self {
+    pub(crate) fn new(registry: Arc<Registry>, config: Arc<CoreConfig>) -> Self {
         Self {
             registry,
             config,
@@ -80,7 +81,8 @@ impl JobManager {
 
         let start_result = (|| {
             let resolved = self.resolve_launch(&application, &request)?;
-            let inspection = inspect_path(&resolved.source).map_err(|error| JobError::Inspection(error.to_string()))?;
+            let inspection =
+                crate::inspect_executable(&resolved.source).map_err(|error| JobError::Inspection(error.to_string()))?;
             let architecture = map_architecture(inspection.architecture)?;
             let launch_request = LaunchRequest {
                 schema_version: SCHEMA_VERSION_V1.into(),
@@ -125,6 +127,7 @@ impl JobManager {
                     job_id,
                     ActiveJob {
                         handle: Arc::new(handle),
+                        poll_lock: Arc::new(Mutex::new(())),
                         record: record.clone(),
                         cancel_requested: false,
                     },
@@ -145,42 +148,46 @@ impl JobManager {
         if timeout_milliseconds > MAX_POLL_MILLISECONDS {
             return Err(JobError::Invalid("poll timeout exceeds 30000 milliseconds"));
         }
-        let handle = {
-            let active = self.lock_active()?;
-            match active.get(id) {
-                Some(job) => Arc::clone(&job.handle),
-                None => {
-                    let job = self.registry.read_job(id).map_err(JobError::Registry)?;
-                    let stream_ended = job.status.is_terminal();
-                    return Ok(JobPollResult {
-                        job,
-                        events: Vec::new(),
-                        stream_ended,
-                    });
-                }
-            }
+        let poll_lock = self.lock_active()?.get(id).map(|job| Arc::clone(&job.poll_lock));
+        let Some(poll_lock) = poll_lock else {
+            return self.poll_stored_job(id);
+        };
+        // Apply each batch in receive order, including when callers poll the same job concurrently.
+        let _poll_guard = match poll_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return self.poll_stored_job(id),
+            Err(TryLockError::Poisoned(_)) => return Err(JobError::Conflict("job poll lock is poisoned")),
+        };
+        let handle = self.lock_active()?.get(id).map(|job| Arc::clone(&job.handle));
+        let Some(handle) = handle else {
+            return self.poll_stored_job(id);
         };
 
         let mut new_events = Vec::new();
-        match handle.next_event(Duration::from_millis(timeout_milliseconds)) {
-            EventPoll::Event(event) => new_events.push(event),
-            EventPoll::Timeout => {}
-            EventPoll::Closed => {}
-        }
-        while new_events.len() < 64 {
-            match handle.next_event(Duration::ZERO) {
-                EventPoll::Event(event) => new_events.push(event),
-                EventPoll::Timeout | EventPoll::Closed => break,
+        let mut timeout = Duration::from_millis(timeout_milliseconds);
+        let stream_exhausted = loop {
+            // Completion is published after the supervisor sends its final event. Its
+            // handle can keep the channel open even when no more events can arrive.
+            let finished = handle.is_finished();
+            let wait = if finished { Duration::ZERO } else { timeout };
+            match handle.next_event(wait) {
+                EventPoll::Event(event) => {
+                    new_events.push(event);
+                    if new_events.len() == 64 {
+                        break false;
+                    }
+                    timeout = Duration::ZERO;
+                }
+                EventPoll::Timeout => break finished,
+                EventPoll::Closed => break true,
             }
-        }
+        };
 
         let mut active = self.lock_active()?;
         let state = active
             .get_mut(id)
             .ok_or(JobError::Conflict("job changed while polling"))?;
-        for event in &new_events {
-            apply_event(state, event);
-        }
+        apply_polled_events(&mut state.record, state.cancel_requested, &new_events, stream_exhausted);
         if state.record.events.len() > MAX_JOB_EVENTS {
             let excess = state.record.events.len() - MAX_JOB_EVENTS;
             state.record.events.drain(..excess);
@@ -195,6 +202,16 @@ impl JobManager {
         Ok(JobPollResult {
             job,
             events: new_events,
+            stream_ended,
+        })
+    }
+
+    fn poll_stored_job(&self, id: &str) -> Result<JobPollResult, JobError> {
+        let job = self.registry.read_job(id).map_err(JobError::Registry)?;
+        let stream_ended = job.status.is_terminal();
+        Ok(JobPollResult {
+            job,
+            events: Vec::new(),
             stream_ended,
         })
     }
@@ -331,33 +348,47 @@ struct ResolvedLaunch {
     environment: BTreeMap<String, String>,
 }
 
-fn apply_event(state: &mut ActiveJob, event: &RuntimeEvent) {
-    state.record.events.push(event.clone());
-    match event.kind {
-        RuntimeEventKind::Exited => {
-            let success = event.exit.as_ref().is_some_and(|exit| exit.success);
-            state.record.status = if state.cancel_requested {
-                JobStatus::Cancelled
-            } else if success {
-                JobStatus::Succeeded
-            } else {
-                JobStatus::Failed
-            };
-            if !success && !state.cancel_requested {
-                state.record.error = Some("process exited unsuccessfully".into());
+fn apply_polled_events(
+    record: &mut JobRecord,
+    cancel_requested: bool,
+    events: &[RuntimeEvent],
+    stream_exhausted: bool,
+) {
+    for event in events {
+        match event.kind {
+            RuntimeEventKind::Exited => {
+                record.status = if record.error.is_some() {
+                    JobStatus::Failed
+                } else if cancel_requested {
+                    JobStatus::Cancelled
+                } else if event.exit.as_ref().is_some_and(|exit| exit.success) {
+                    JobStatus::Succeeded
+                } else {
+                    record.error = Some("process exited unsuccessfully".into());
+                    JobStatus::Failed
+                };
             }
-        }
-        RuntimeEventKind::Failed => {
-            if state.record.error.is_none() {
-                state.record.error = event.message.clone().or_else(|| Some("runtime failed".into()));
+            RuntimeEventKind::Failed => {
+                record
+                    .error
+                    .get_or_insert_with(|| event.message.clone().unwrap_or_else(|| "runtime failed".into()));
             }
+            RuntimeEventKind::TimedOut => {
+                record.error.get_or_insert_with(|| "maximum runtime exceeded".into());
+            }
+            RuntimeEventKind::Started
+            | RuntimeEventKind::Output
+            | RuntimeEventKind::TerminateRequested
+            | RuntimeEventKind::GracePeriodExpired
+            | RuntimeEventKind::WineServerStopRequested => {}
         }
-        RuntimeEventKind::Started
-        | RuntimeEventKind::Output
-        | RuntimeEventKind::TerminateRequested
-        | RuntimeEventKind::TimedOut
-        | RuntimeEventKind::GracePeriodExpired
-        | RuntimeEventKind::WineServerStopRequested => {}
+    }
+    record.events.extend_from_slice(events);
+    if stream_exhausted && !record.status.is_terminal() {
+        record.status = JobStatus::Failed;
+        record
+            .error
+            .get_or_insert_with(|| "runtime event stream ended before the process exit".into());
     }
 }
 
@@ -403,3 +434,98 @@ impl fmt::Display for JobError {
 }
 
 impl std::error::Error for JobError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compatforge_domain::ProcessExit;
+
+    fn running_job() -> JobRecord {
+        JobRecord {
+            schema_version: SCHEMA_VERSION_V1.into(),
+            id: "job-1".into(),
+            application_id: "7zip".into(),
+            kind: JobKind::Launch,
+            status: JobStatus::Running,
+            created_at_milliseconds: 0,
+            updated_at_milliseconds: 0,
+            inspection: None,
+            launch_plan: None,
+            events: Vec::new(),
+            assessment: None,
+            error: None,
+        }
+    }
+
+    fn runtime_event(kind: RuntimeEventKind, sequence: u64) -> RuntimeEvent {
+        RuntimeEvent {
+            schema_version: SCHEMA_VERSION_V1.into(),
+            request_id: "job-1".into(),
+            sequence,
+            elapsed_milliseconds: sequence,
+            kind,
+            process_id: None,
+            output: None,
+            exit: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn runtime_failure_stays_failed_after_exit_zero_or_cancellation() {
+        let mut failure = runtime_event(RuntimeEventKind::Failed, 1);
+        failure.message = Some("wineserver cleanup failed: Wine cleanup failed: ClientCleanup".into());
+        let mut exited = runtime_event(RuntimeEventKind::Exited, 2);
+        exited.exit = Some(ProcessExit {
+            code: Some(0),
+            success: true,
+        });
+        for (cancel_requested, clean_status) in [(false, JobStatus::Succeeded), (true, JobStatus::Cancelled)] {
+            let mut job = running_job();
+            apply_polled_events(&mut job, cancel_requested, std::slice::from_ref(&failure), false);
+            assert!(!job.status.is_terminal());
+            apply_polled_events(&mut job, cancel_requested, std::slice::from_ref(&exited), false);
+            assert_eq!(job.status, JobStatus::Failed);
+            assert_eq!(job.error, failure.message);
+            assert_eq!(job.events, vec![failure.clone(), exited.clone()]);
+
+            let mut clean_job = running_job();
+            apply_polled_events(&mut clean_job, cancel_requested, std::slice::from_ref(&exited), false);
+            assert_eq!(clean_job.status, clean_status);
+            assert_eq!(clean_job.error, None);
+        }
+    }
+
+    #[test]
+    fn runtime_timeout_stays_failed_after_exit_zero() {
+        let mut exceeded = runtime_event(RuntimeEventKind::TimedOut, 1);
+        exceeded.message = Some("maximum runtime exceeded".into());
+        let mut exited = runtime_event(RuntimeEventKind::Exited, 2);
+        exited.exit = Some(ProcessExit {
+            code: Some(0),
+            success: true,
+        });
+        let mut job = running_job();
+        apply_polled_events(&mut job, false, &[exceeded, exited], false);
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.error.as_deref(), Some("maximum runtime exceeded"));
+    }
+
+    #[test]
+    fn exhausted_stream_without_exit_fails_with_the_first_diagnostic() {
+        let mut failure = runtime_event(RuntimeEventKind::Failed, 1);
+        failure.message = Some("process wait failed".into());
+        let mut job = running_job();
+        apply_polled_events(&mut job, false, std::slice::from_ref(&failure), true);
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.error, failure.message);
+
+        let mut job = running_job();
+        apply_polled_events(&mut job, false, &[], true);
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(
+            job.error.as_deref(),
+            Some("runtime event stream ended before the process exit")
+        );
+    }
+}

@@ -714,6 +714,9 @@ fn service_failure(error: ServiceError) -> FfiFailure {
         "not-found" => CfStatus::NotFound,
         "conflict" => CfStatus::Conflict,
         "invalid-request" => CfStatus::InvalidArgument,
+        "invalid-executable" => CfStatus::InspectionFailed,
+        "provider-unavailable" => CfStatus::PlanningFailed,
+        "permission-denied" => CfStatus::AuthorizationFailed,
         _ => CfStatus::ServiceFailed,
     };
     FfiFailure::new(status, error.to_string())

@@ -46,7 +46,6 @@ dependencies = [
  "compatforge-capability",
  "compatforge-domain",
  "compatforge-guest-artifact",
- "compatforge-inspect",
  "compatforge-orchestrator",
  "compatforge-process",
  "compatforge-provider-linux",

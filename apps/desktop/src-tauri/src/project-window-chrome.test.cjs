@@ -114,6 +114,17 @@ test('eight resize edges call native directions and hide after maximizing', asyn
   f.state.maximized = true; f.controller.refresh(); await tick(); await tick();
   assert.equal(edges.style.display, 'none'); f.controller.destroy();
 });
+test('macOS leaves edges to AppKit and still publishes native window state', async () => {
+  for (const decorated of [true, false]) {
+    const f = fixture({ macos: true, decorated }); await tick();
+    assert.equal(f.doc.documentElement.children.length, 0);
+    assert.equal(f.doc.documentElement.getAttribute('data-window-decorated'), String(decorated));
+    f.state.maximized = true; f.controller.refresh(); await tick(); await tick();
+    assert.equal(f.doc.documentElement.getAttribute('data-window-maximized'), 'true');
+    assert.equal(f.actions().length, 0);
+    f.controller.destroy();
+  }
+});
 test('errors leave native handlers usable and never create active resize edges', async () => {
   const f = fixture({ reject: true }); await tick();
   assert.equal(f.event('mousedown', [new Element('deep')]).stopped, undefined);

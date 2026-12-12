@@ -9,7 +9,6 @@ use compatforge_guest_artifact::PublishedEvidenceBinding;
 use compatforge_guest_artifact::{
     GuestArtifactStore, HeldExternalWorkRoot, InheritedEvidenceFile, PinnedBottleExecutable, PinnedEvidenceKind,
 };
-use compatforge_inspect::inspect_path;
 use compatforge_orchestrator::{PolicyEngine, PreparedLaunch};
 use compatforge_process::LaunchHandle;
 use compatforge_process::{EventPoll, ProcessError, ProcessSupervisor};
@@ -20,7 +19,9 @@ use compatforge_provider_macos::{
     create_local_context as create_macos_local_context, MacOsLocalContextRequest, MacOsProviderConfig, MacOsProviderSet,
 };
 use compatforge_runtime::{sha256_digest_bytes, RejectAllSignatures, RuntimePackStore};
-use compatforge_service::{AutomationService, ServiceConfig, ServiceRequest};
+use compatforge_service::{
+    compile_launch_plan, inspect_executable, AutomationService, ServiceConfig, ServiceError, ServiceRequest,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::error::Error;
@@ -233,6 +234,24 @@ const PINNED_RUNTIME_REQUEST_ID: &str = "pinned-sumatrapdf";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|argument| argument == "--json-errors") {
+        let arguments = &arguments[1..];
+        if let Err(error) = run_analysis_command(arguments) {
+            let (operation, code) = (
+                arguments.first().map(String::as_str),
+                error
+                    .downcast_ref::<ServiceError>()
+                    .map_or("invalid-request", ServiceError::code),
+            );
+            let _ = writeln!(
+                io::stderr().lock(),
+                "{}",
+                versioned_error(None, operation, code, &error.to_string())
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
     let is_bottle = arguments.first().is_some_and(|argument| argument == "bottle");
     let is_pinned = arguments
         .first()
@@ -250,6 +269,17 @@ fn main() {
             eprintln!("compatforge-cli: {error}");
         }
         std::process::exit(1);
+    }
+}
+
+fn run_analysis_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    match arguments {
+        [command, _] if command == "inspect" => run_arguments(arguments),
+        [command, _, _] if command == "plan" => run_arguments(arguments),
+        _ => Err(ServiceError::Invalid(
+            "--json-errors requires inspect <executable> or plan <context> <request>".into(),
+        )
+        .into()),
     }
 }
 
@@ -292,7 +322,10 @@ fn run_arguments(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         [command, executable_path] if command == "inspect" => {
             let executable_path = absolute_path(Path::new(executable_path))?;
-            println!("{}", serde_json::to_string_pretty(&inspect_path(&executable_path)?)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&inspect_executable(&executable_path)?)?
+            );
         }
         [group, platform, command, config_path] if group == "provider" && platform == "macos" && command == "probe" => {
             let config = read_json::<MacOsProviderConfig>(Path::new(config_path))?;
@@ -346,10 +379,12 @@ fn run_arguments(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let service = AutomationService::new(config, service_config)?;
             println!("{}", serde_json::to_string(&service.call(request)?)?);
         }
-        [command, config_path, service_config_path] if command == "api-session" => {
+        [command, config_path, service_config_path, options @ ..]
+            if command == "api-session" && (options.is_empty() || options == ["--continue-on-error"]) =>
+        {
             let config = read_json::<CoreConfig>(Path::new(config_path))?;
             let service_config = read_json::<ServiceConfig>(Path::new(service_config_path))?;
-            run_api_session(AutomationService::new(config, service_config)?)?;
+            run_api_session(AutomationService::new(config, service_config)?, !options.is_empty())?;
         }
         [command, config_path, request_path, milliseconds] if command == "launch-terminate" => {
             let config = read_json::<CoreConfig>(Path::new(config_path))?;
@@ -1484,24 +1519,59 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Box<dyn E
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn run_api_session(service: AutomationService) -> Result<(), Box<dyn Error>> {
+fn run_api_session(service: AutomationService, continue_on_error: bool) -> Result<(), Box<dyn Error>> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
+    let stdout = io::stdout();
+    write_api_session(&service, stdin.lock(), stdout.lock(), continue_on_error)
+}
+
+fn write_api_session(
+    service: &AutomationService,
+    input: impl BufRead,
+    mut output: impl Write,
+    continue_on_error: bool,
+) -> Result<(), Box<dyn Error>> {
+    for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let request: ServiceRequest = serde_json::from_str(&line)?;
-        serde_json::to_writer(&mut stdout, &service.call(request)?)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
+        match serde_json::from_str::<ServiceRequest>(&line) {
+            Ok(request) if continue_on_error => {
+                let request_id = request.request_id.clone();
+                let operation = request.operation.clone();
+                match service.call(request) {
+                    Ok(response) => serde_json::to_writer(&mut output, &response)?,
+                    Err(error) => serde_json::to_writer(
+                        &mut output,
+                        &versioned_error(Some(&request_id), Some(&operation), error.code(), &error.to_string()),
+                    )?,
+                }
+            }
+            Ok(request) => serde_json::to_writer(&mut output, &service.call(request)?)?,
+            Err(error) if continue_on_error => serde_json::to_writer(
+                &mut output,
+                &versioned_error(None, None, "invalid-request", &error.to_string()),
+            )?,
+            Err(error) => return Err(error.into()),
+        }
+        output.write_all(b"\n")?;
+        output.flush()?;
     }
     Ok(())
 }
 
+fn versioned_error(request_id: Option<&str>, operation: Option<&str>, code: &str, message: &str) -> Value {
+    serde_json::json!({
+        "schemaVersion": compatforge_domain::SCHEMA_VERSION_V1,
+        "requestId": request_id,
+        "operation": operation,
+        "error": { "code": code, "message": message }
+    })
+}
+
 fn print_plan(config: &CoreConfig, request: &LaunchRequest) -> Result<(), Box<dyn Error>> {
-    let plan = PolicyEngine::compile(config, request)?;
+    let plan = compile_launch_plan(config, request)?;
     println!("{}", serde_json::to_string_pretty(&plan)?);
     Ok(())
 }
@@ -1794,6 +1864,8 @@ fn print_help() {
     println!("  compatforge-cli local macos context <bootstrap-request.json> <private-context-output.json>");
     println!("  compatforge-cli demo-plan");
     println!("  compatforge-cli plan <context-config.json> <launch-request.json>");
+    println!("  compatforge-cli --json-errors inspect <windows-executable>");
+    println!("  compatforge-cli --json-errors plan <context-config.json> <launch-request.json>");
     println!(
         "  compatforge-cli prepared-plan <context-config.json> <absolute-windows-executable> <launch-request.json>"
     );
@@ -1804,7 +1876,7 @@ fn print_help() {
     println!("  compatforge-cli launch <context-config.json> <launch-request.json>");
     println!("  compatforge-cli launch-terminate <context-config.json> <launch-request.json> <delay-ms>");
     println!("  compatforge-cli api <context-config.json> <service-config.json> <service-request.json>");
-    println!("  compatforge-cli api-session <context-config.json> <service-config.json>  # JSON Lines on stdin/stdout");
+    println!("  compatforge-cli api-session <context-config.json> <service-config.json> [--continue-on-error]");
     println!("  compatforge-cli runtime manifest-digest <manifest.json>");
     println!("  compatforge-cli runtime install <store-root> <bundle-root> <manifest-relative-path>");
     println!("  compatforge-cli runtime verify <store-root> <pack-digest>");
@@ -1815,6 +1887,46 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_session_can_report_errors_without_losing_later_requests() {
+        let root = std::env::temp_dir().join(format!("compatforge-cli-api-session-{}", std::process::id()));
+        let mut config: CoreConfig =
+            serde_json::from_str(include_str!("../../../examples/context-config.linux-arm64.json")).unwrap();
+        config.storage_root = root.join("storage").to_str().unwrap().to_owned();
+        let service = AutomationService::new(
+            config,
+            ServiceConfig {
+                schema_version: compatforge_domain::SCHEMA_VERSION_V1.into(),
+                service_root: root.join("service").to_str().unwrap().to_owned(),
+            },
+        )
+        .unwrap();
+        let requests = br#"{"schemaVersion":"1","requestId":"first","operation":"bottles.list","payload":{}}
+{"schemaVersion":"1","requestId":"missing","operation":"bottles.get","payload":{"id":"missing-bottle"}}
+{invalid JSON
+{"schemaVersion":"1","requestId":"last","operation":"bottles.list","payload":{}}
+"#;
+        let mut output = Vec::new();
+        assert!(write_api_session(&service, requests.as_slice(), &mut output, false).is_err());
+        let first_response = std::str::from_utf8(&output).unwrap().trim_end().to_owned();
+        assert_eq!(first_response.lines().count(), 1);
+
+        output.clear();
+        write_api_session(&service, requests.as_slice(), &mut output, true).unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert_eq!(output.lines().next(), Some(first_response.as_str()));
+        let responses: Vec<Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(responses.len(), 4);
+        assert_eq!(responses[1]["requestId"], "missing");
+        assert_eq!(responses[1]["operation"], "bottles.get");
+        assert_eq!(responses[1]["error"]["code"], "not-found");
+        assert!(responses[2]["requestId"].is_null());
+        assert!(responses[2]["operation"].is_null());
+        assert_eq!(responses[2]["error"]["code"], "invalid-request");
+        assert_eq!(responses[3]["requestId"], "last");
+        assert_eq!(responses[3]["result"], serde_json::json!([]));
+    }
 
     struct SupervisionFake {
         events: std::cell::RefCell<std::collections::VecDeque<EventPoll>>,

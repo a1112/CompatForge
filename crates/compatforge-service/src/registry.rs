@@ -264,28 +264,49 @@ impl Registry {
         let _guard = self.lock_mutation()?;
         let source = self.storage_root.join("bottles").join(id);
         require_directory(&source, "bottle")?;
+        require_directory(&self.service_root.join("archives"), "bottle archive receipts")?;
         let now = now_milliseconds();
-        let archive_id = format!("{id}-{now}-{}", ARCHIVE_COUNTER.fetch_add(1, Ordering::Relaxed));
-        validate_registry_id(&archive_id)?;
+        let archive_id = format!(
+            "archive-{now}-{}-{}",
+            std::process::id(),
+            ARCHIVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         let destination = self.storage_root.join("archives").join(&archive_id);
-        if destination.exists() {
-            return Err(RegistryError::Conflict("archive already exists"));
-        }
-        fs::rename(&source, &destination).map_err(RegistryError::Io)?;
+        let relative_receipt = archive_relative_path(&archive_id);
+        let receipt_path = self.service_root.join(&relative_receipt);
+        require_absent(&destination, "archive already exists")?;
+        require_absent(&receipt_path, "archive receipt already exists")?;
         let archive = BottleArchive {
             schema_version: SCHEMA_VERSION_V1.into(),
-            archive_id: archive_id.clone(),
+            archive_id,
             bottle_id: id.into(),
             archived_at_milliseconds: now,
         };
+        // Publish the receipt while the original Bottle is still in place.
         self.store
-            .write(archive_relative_path(&archive_id), &archive)
+            .write(relative_receipt, &archive)
             .map_err(|error| RegistryError::Store(error.to_string()))?;
+        if let Err(error) = fs::rename(&source, &destination) {
+            if let Err(cleanup_error) = remove_regular_file(&receipt_path) {
+                return Err(RegistryError::Store(format!(
+                    "could not move Bottle into archive ({error}) or discard the unused receipt ({cleanup_error})"
+                )));
+            }
+            return Err(RegistryError::Io(error));
+        }
         Ok(archive)
     }
 
     pub(crate) fn list_archives(&self) -> Result<Vec<BottleArchive>, RegistryError> {
+        let _guard = self.lock_mutation()?;
         let mut records: Vec<BottleArchive> = read_json_directory(&self.service_root.join("archives"))?;
+        for archive in &records {
+            validate_archive_receipt(archive)?;
+        }
+        records.retain(|archive| {
+            is_directory(&self.storage_root.join("archives").join(&archive.archive_id))
+                || !is_directory(&self.storage_root.join("bottles").join(&archive.bottle_id))
+        });
         records.sort_by_key(|record| Reverse(record.archived_at_milliseconds));
         Ok(records)
     }
@@ -293,19 +314,36 @@ impl Registry {
     pub(crate) fn restore_bottle(&self, archive_id: &str) -> Result<BottleSummary, RegistryError> {
         validate_registry_id(archive_id)?;
         let _guard = self.lock_mutation()?;
+        let relative_receipt = archive_relative_path(archive_id);
+        let receipt_path = self.service_root.join(&relative_receipt);
+        if !is_regular_file(&receipt_path) {
+            return Err(RegistryError::NotFound("bottle archive"));
+        }
         let archive: BottleArchive = self
             .store
-            .read(archive_relative_path(archive_id))
-            .map_err(|_| RegistryError::NotFound("bottle archive"))?;
+            .read(relative_receipt)
+            .map_err(|error| RegistryError::Store(error.to_string()))?;
+        validate_archive_receipt(&archive)?;
+        if archive.archive_id != archive_id {
+            return Err(RegistryError::Invalid("archive receipt id does not match its file"));
+        }
         let source = self.storage_root.join("archives").join(archive_id);
         require_directory(&source, "bottle archive")?;
         let destination = self.storage_root.join("bottles").join(&archive.bottle_id);
-        if destination.exists() {
-            return Err(RegistryError::Conflict("bottle already exists"));
-        }
+        require_absent(&destination, "bottle already exists")?;
+        let applications = self.list_application_records_unlocked()?;
         fs::rename(&source, &destination).map_err(RegistryError::Io)?;
-        remove_regular_file(&self.service_root.join(archive_relative_path(archive_id)))?;
-        self.get_bottle_unlocked(&archive.bottle_id)
+        if let Err(error) = remove_regular_file(&receipt_path) {
+            let rollback = require_absent(&source, "archive already exists")
+                .and_then(|()| fs::rename(&destination, &source).map_err(RegistryError::Io));
+            if let Err(rollback_error) = rollback {
+                return Err(RegistryError::Store(format!(
+                    "could not consume archive receipt ({error}) or move Bottle back into archive ({rollback_error})"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(self.bottle_summary(&archive.bottle_id, &applications))
     }
 
     pub(crate) fn write_job(&self, job: &JobRecord) -> Result<(), RegistryError> {
@@ -339,7 +377,8 @@ impl Registry {
             }
             job.status = JobStatus::Failed;
             job.updated_at_milliseconds = now_milliseconds();
-            job.error = Some("service process ended before the job reached a terminal event".into());
+            job.error
+                .get_or_insert_with(|| "service process ended before the job reached a terminal event".into());
             self.write_job(&job)?;
         }
         Ok(())
@@ -447,6 +486,14 @@ fn validate_registry_id(id: &str) -> Result<(), RegistryError> {
     validate_id("id", id).map_err(|error| RegistryError::InvalidOwned(error.to_string()))
 }
 
+fn validate_archive_receipt(archive: &BottleArchive) -> Result<(), RegistryError> {
+    if archive.schema_version != SCHEMA_VERSION_V1 {
+        return Err(RegistryError::Invalid("unsupported archive receipt version"));
+    }
+    validate_registry_id(&archive.archive_id)?;
+    validate_registry_id(&archive.bottle_id)
+}
+
 fn read_json_directory<T: serde::de::DeserializeOwned>(directory: &Path) -> Result<Vec<T>, RegistryError> {
     create_directory(directory)?;
     let mut values = Vec::new();
@@ -510,6 +557,14 @@ fn require_directory(path: &Path, label: &'static str) -> Result<(), RegistryErr
         Ok(())
     } else {
         Err(RegistryError::NotFound(label))
+    }
+}
+
+fn require_absent(path: &Path, label: &'static str) -> Result<(), RegistryError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(RegistryError::Conflict(label)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(RegistryError::Io(error)),
     }
 }
 
@@ -592,6 +647,90 @@ mod tests {
         assert_eq!(registry.list_archives().unwrap(), vec![archive.clone()]);
         let restored = registry.restore_bottle(&archive.archive_id).unwrap();
         assert_eq!(restored.id, "gui-7zip");
+    }
+
+    #[test]
+    fn archival_round_trip_preserves_a_long_bottle_id() {
+        let (service_root, storage_root) = roots("long-bottle-id");
+        let registry = Registry::new(service_root, storage_root).unwrap();
+        let id = "a".repeat(240);
+        let file = registry.bottle_drive_c(&id).join("example.txt");
+        registry.create_bottle(&id).unwrap();
+        fs::write(&file, b"saved bytes").unwrap();
+        let archive = registry.archive_bottle(&id).unwrap();
+        assert!(!file.exists());
+        assert_eq!(registry.restore_bottle(&archive.archive_id).unwrap().id, id);
+        assert_eq!(fs::read(file).unwrap(), b"saved bytes");
+    }
+
+    #[test]
+    fn receipt_publication_failure_keeps_bottle_active() {
+        let (service_root, storage_root) = roots("archive-receipt-failure");
+        let registry = Registry::new(service_root.clone(), storage_root.clone()).unwrap();
+        let bottle_id = "test-bottle";
+        registry.create_bottle(bottle_id).unwrap();
+        let file = registry.bottle_drive_c(bottle_id).join("example.txt");
+        fs::write(&file, b"saved bytes").unwrap();
+        let receipts = service_root.join("archives");
+        fs::remove_dir(&receipts).unwrap();
+        fs::write(receipts, b"unavailable directory").unwrap();
+
+        assert!(registry.archive_bottle(bottle_id).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"saved bytes");
+        assert_eq!(fs::read_dir(storage_root.join("archives")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn archive_listing_waits_for_the_move_and_older_receipts_still_restore() {
+        let (service_root, storage_root) = roots("existing-archive");
+        let registry = Registry::new(service_root, storage_root.clone()).unwrap();
+        let bottle_id = "test-bottle";
+        registry.create_bottle(bottle_id).unwrap();
+        let receipt = BottleArchive {
+            schema_version: SCHEMA_VERSION_V1.into(),
+            archive_id: "test-bottle-1700000000000-1".into(),
+            bottle_id: bottle_id.into(),
+            archived_at_milliseconds: 1_700_000_000_000,
+        };
+        registry
+            .store
+            .write(archive_relative_path(&receipt.archive_id), &receipt)
+            .unwrap();
+        assert!(registry.list_archives().unwrap().is_empty());
+
+        fs::rename(
+            storage_root.join("bottles").join(bottle_id),
+            storage_root.join("archives").join(&receipt.archive_id),
+        )
+        .unwrap();
+        assert_eq!(registry.list_archives().unwrap(), vec![receipt.clone()]);
+        assert_eq!(registry.restore_bottle(&receipt.archive_id).unwrap().id, bottle_id);
+        assert!(registry.list_archives().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restart_preserves_the_first_diagnostic_of_an_interrupted_job() {
+        let (service_root, storage_root) = roots("interrupted-job");
+        let registry = Registry::new(service_root, storage_root).unwrap();
+        let job = JobRecord {
+            schema_version: SCHEMA_VERSION_V1.into(),
+            id: "job-test".into(),
+            application_id: "test-app".into(),
+            kind: JobKind::Launch,
+            status: JobStatus::Running,
+            created_at_milliseconds: 1,
+            updated_at_milliseconds: 1,
+            inspection: None,
+            launch_plan: None,
+            events: Vec::new(),
+            assessment: None,
+            error: Some("runtime diagnostic".into()),
+        };
+        registry.write_job(&job).unwrap();
+        registry.recover_interrupted_jobs().unwrap();
+        let recovered = registry.read_job(&job.id).unwrap();
+        assert_eq!(recovered.status, JobStatus::Failed);
+        assert_eq!(recovered.error, job.error);
     }
 
     #[test]
