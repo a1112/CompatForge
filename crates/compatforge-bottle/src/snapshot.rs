@@ -2215,6 +2215,7 @@ mod tests {
     use std::io::{Seek as _, SeekFrom, Write as _};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::time::SystemTime;
 
     const MANIFEST: &[u8] = br#"{"id":"bottle-1","name":"Example Bottle","windowsVersion":"win10","arch":"win64","engineId":"wine-9","envOverrides":{},"installedApps":[],"createdAt":"2026-08-08T00:00:00Z","updatedAt":"2026-08-08T00:00:01Z"}
@@ -2223,6 +2224,7 @@ mod tests {
     const MANIFEST_DIGEST: &str = "sha256:fded28721427e68a8055a2f21a3de49f18f6f40eef790ddd0e8aeae7679b64bd";
     const PAYLOAD_DIGEST: &str = "sha256:d3b26e1f1ce13bde26578063b679fab4dbba401f23bc8ed938f8f4d5713f5048";
     const SNAPSHOT_DIGEST: &str = "sha256:8e363a6b4bbb9af21979ab56432b303eb069e8f410641cd2860ad4755cec6a37";
+    static CURRENT_DIR_LOCK: Mutex<()> = Mutex::new(());
     const SORTED_PUBLISHED_SNAPSHOT: &[u8] = br#"{
   "bottleId": "bottle-1",
   "entries": [
@@ -2746,6 +2748,7 @@ mod tests {
 
     #[test]
     fn snapshot_rejects_relative_overlapping_roots_before_writing() {
+        let _current_dir_lock = CURRENT_DIR_LOCK.lock().unwrap();
         let current_before = std::env::current_dir().unwrap();
         let temporary = TemporaryDirectory::new_in(&current_before, "snapshot-overlap");
 
@@ -2776,6 +2779,7 @@ mod tests {
 
     #[test]
     fn pending_store_accepts_an_explicit_relative_root_when_components_are_missing() {
+        let _current_dir_lock = CURRENT_DIR_LOCK.lock().unwrap();
         let temporary = TemporaryDirectory::new("relative-store-root");
         let current = std::env::current_dir().unwrap();
         std::env::set_current_dir(temporary.path()).unwrap();
